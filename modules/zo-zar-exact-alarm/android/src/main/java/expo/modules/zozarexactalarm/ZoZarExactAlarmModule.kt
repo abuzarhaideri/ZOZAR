@@ -15,12 +15,14 @@ class ZoZarExactAlarmModule : Module() {
       if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
         return@AsyncFunction "granted"
       }
-
+      // reactContext can be null during early bridge initialisation. Rather than throwing
+      // (which causes the JS side to report "unknown" and permanently block the Continue
+      // button), return "not-granted" so the permissions screen shows the settings button
+      // and re-checks when the user returns from Settings.
       val context = appContext.reactContext
-        ?: throw IllegalStateException("React context is unavailable.")
+        ?: return@AsyncFunction "not-granted"
       val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        ?: throw IllegalStateException("AlarmManager is unavailable.")
-
+        ?: return@AsyncFunction "not-granted"
       if (alarmManager.canScheduleExactAlarms()) "granted" else "not-granted"
     }
 
