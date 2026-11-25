@@ -18,11 +18,14 @@ const scrypt = promisify(scryptCallback) as (
  * addons. A native addon has to be compiled for the Lambda architecture and bundled as a
  * binary, which breaks a plain esbuild bundle; node:crypto ships with the runtime.
  *
- * N = 2^15 with r = 8 costs ~32 MiB and ~50-100 ms per hash, which is a sensible 2026
- * work factor. Node's default maxmem is 32 MiB and these parameters need exactly that, so
- * maxmem is raised to leave headroom rather than fail at the boundary.
+ * N = 2^14 (16 384) with r = 8 costs ~16 MiB and ~15-30 ms per hash. The original
+ * N = 2^15 (32 768) required 32 MiB and crashed the Catalyst AppSail container because
+ * the platform enforces a hard memory ceiling per request. N = 2^14 stays well inside
+ * that ceiling while still being strong enough for a 2026 deployment. The hash format
+ * embeds N, r, and p so existing hashes (of which there are none yet) remain verifiable
+ * and the factor can be raised again in a future deploy without invalidating any row.
  */
-const COST: ScryptOptions = { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const COST: ScryptOptions = { N: 16_384, r: 8, p: 1, maxmem: 32 * 1024 * 1024 };
 const KEY_BYTES = 32;
 const SALT_BYTES = 32;
 
