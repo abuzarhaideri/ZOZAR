@@ -1,6 +1,8 @@
 package expo.modules.zozarexactalarm
 
 import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -18,7 +20,7 @@ import android.widget.LinearLayout
 import android.widget.Space
 import android.widget.TextView
 import org.json.JSONObject
-import kotlin.math.abs
+import kotlin.random.Random
 
 class ZoZarAlarmActivity : Activity() {
   private lateinit var alarm: JSONObject
@@ -27,6 +29,8 @@ class ZoZarAlarmActivity : Activity() {
   private var answers = emptyList<String>()
   private var prompts = emptyList<String>()
   private var input: EditText? = null
+  /** The last ring was solved, and this screen is only waiting for the phone to be unlocked. */
+  private var finished = false
 
   // Hearth dark palette. The ring screen is always dark: it is shown at night, over the lock screen.
   private val colorBackground = Color.rgb(28, 28, 25)      // #1C1C19
@@ -43,12 +47,43 @@ class ZoZarAlarmActivity : Activity() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) { setShowWhenLocked(true); setTurnScreenOn(true) }
     else window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD)
-    val alarmId = intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID) ?: run { finish(); return }
-    alarm = AlarmStore.get(this, alarmId) ?: run { finish(); return }
-    showRing()
+    showRinging(intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID))
   }
 
-  override fun onBackPressed() { /* The alarm cannot be dismissed without a choice. */ }
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    // A second alarm going off must not wipe out a half-solved challenge. It is shown next.
+    if (!isCurrentRinging()) showRinging(intent.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID))
+  }
+
+  override fun onResume() {
+    super.onResume()
+    // Switched off or deleted in the app while this screen was behind it.
+    if (!finished && !isFinishing && !isCurrentRinging()) showRinging(null)
+  }
+
+  @Deprecated("Deprecated in Java")
+  override fun onBackPressed() {
+    // The alarm cannot be dismissed without a choice.
+    if (finished) finish()
+  }
+
+  private fun isCurrentRinging() = ::alarm.isInitialized && AlarmStore.ringing(this, alarm.getString("alarmId")) != null
+
+  /** Shows the wanted ring, or whichever one is going. Only a ring can be shown: Android
+   * also opens this screen from its upcoming-alarm shortcut, hours before there is one. */
+  private fun showRinging(wantedId: String?) {
+    val ring = wantedId?.let { AlarmStore.ringing(this, it) } ?: AlarmStore.ringing(this).lastOrNull()
+    if (ring == null) {
+      packageManager.getLaunchIntentForPackage(packageName)?.let { launch -> runCatching { startActivity(launch) } }
+      finish()
+      return
+    }
+    finished = false
+    alarm = ring
+    showRing()
+  }
 
   private fun base(): LinearLayout {
     root = LinearLayout(this).apply {
@@ -73,21 +108,31 @@ class ZoZarAlarmActivity : Activity() {
     root.addView(label(alarm.optString("title", "It’s time to wake up."), 24f, colorText).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(8)) })
     root.addView(label("Take it one step at a time.", 16f, colorTextSecondary).apply { gravity = Gravity.CENTER })
     root.addView(Space(this).apply { layoutParams = LinearLayout.LayoutParams(1, 0, 1f) })
+    // A sound check has nothing to confirm, so it can simply be stopped.
+    if (alarm.optBoolean("isTest")) { root.addView(button("Stop sound check", true) { complete() }); return }
+    val error = label("", 14f, colorError).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+    root.addView(error)
     root.addView(button("I’m awake", true) { beginChallenge() })
-    if (alarm.optInt("snoozeCount", 0) < 1) root.addView(button("Snooze 5 minutes", false) { AlarmScheduler.snooze(this, alarm.getString("alarmId"), 5); finish() })
+    if (alarm.optInt("snoozeCount", 0) < 1) root.addView(button("Snooze 5 minutes", false) {
+      runCatching { AlarmScheduler.snooze(this, alarm.getString("alarmId"), 5) }
+        .onSuccess { if (AlarmStore.ringing(this).isEmpty()) finish() else showRinging(null) }
+        .onFailure { error.text = "Android would not allow a snooze. Finish the challenge to stop this alarm."; error.visibility = View.VISIBLE }
+    })
     else root.addView(label("You’ve already snoozed once. Finish the challenge to stop this alarm.", 16f, colorTextSecondary).apply { gravity = Gravity.CENTER; setPadding(0, dp(18), 0, 0) })
   }
 
   private fun beginChallenge() {
     val difficulty = alarm.optString("difficulty", "Easy")
-    val seed = abs(alarm.getString("alarmId").hashCode())
+    // Fresh numbers every time. A repeating alarm that asked the same question each morning
+    // could soon be answered half asleep.
+    fun pick(from: Int, count: Int) = from + Random.nextInt(count)
     when (difficulty) {
       "Easy" -> {
-        val a = 3 + seed % 6; val b = 1 + seed % 3; val c = 5 + seed % 4; val d = 1 + seed % 4
+        val a = pick(3, 6); val b = pick(1, 3); val c = pick(5, 4); val d = pick(1, 4)
         prompts = listOf("What is $a + $b?", "What is $c − $d?"); answers = listOf("${a + b}", "${c - d}")
       }
       "Medium" -> {
-        val a = 24 + seed % 31; val b = 12 + seed % 17; val c = 61 + seed % 25; val d = 20 + seed % 20; val e = 33 + seed % 30; val f = 11 + seed % 19
+        val a = pick(24, 31); val b = pick(12, 17); val c = pick(61, 25); val d = pick(20, 20); val e = pick(33, 30); val f = pick(11, 19)
         prompts = listOf("What is $a + $b?", "What is $c − $d?", "What is $e + $f?"); answers = listOf("${a + b}", "${c - d}", "${e + f}")
       }
       else -> {
@@ -122,10 +167,32 @@ class ZoZarAlarmActivity : Activity() {
   }
 
   private fun complete() {
-    val alarmId = alarm.getString("alarmId")
-    AlarmScheduler.complete(this, alarmId)
-    val occurrenceId = alarm.optString("occurrenceId", alarmId)
-    val launch = Intent(Intent.ACTION_VIEW, Uri.parse("zo-zar://wake/$occurrenceId?nativeCompleted=1")).apply { setPackage(packageName); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
+    AlarmScheduler.complete(this, alarm.getString("alarmId"))
+    if (AlarmStore.ringing(this).isNotEmpty()) { showRinging(null); return }
+    if (alarm.optBoolean("isTest")) { finish(); return }
+    finished = true
+    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && keyguard.isKeyguardLocked) showUnlock(keyguard) else openConfirmation()
+  }
+
+  /** The wake is already recorded on this phone, but only the app can send it, and the app
+   * cannot run behind a locked screen. So the phone is asked to unlock. */
+  @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
+  private fun showUnlock(keyguard: KeyguardManager) {
+    fun unlock() = keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
+      override fun onDismissSucceeded() { openConfirmation() }
+    })
+    base()
+    root.addView(label("Your alarm has stopped.", 28f, colorText).apply { gravity = Gravity.CENTER; setTypeface(typeface, android.graphics.Typeface.BOLD) })
+    root.addView(label("Unlock your phone so ZO-ZAR can record that you’re up.", 16f, colorTextSecondary).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, 0) })
+    root.addView(Space(this).apply { layoutParams = LinearLayout.LayoutParams(1, 0, 1f) })
+    root.addView(button("Unlock", true) { unlock() })
+    unlock()
+  }
+
+  private fun openConfirmation() {
+    val launch = Intent(Intent.ACTION_VIEW, Uri.parse("zo-zar://wake/${alarm.getString("alarmId")}?nativeCompleted=1&at=${System.currentTimeMillis()}")).apply { setPackage(packageName); addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP) }
     runCatching { startActivity(launch) }
     finish()
   }

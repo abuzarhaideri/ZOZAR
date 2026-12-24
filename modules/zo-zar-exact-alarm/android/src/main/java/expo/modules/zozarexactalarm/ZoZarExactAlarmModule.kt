@@ -55,12 +55,33 @@ class ZoZarExactAlarmModule : Module() {
 
     AsyncFunction("getScheduledAlarms") {
       val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
-      AlarmStore.all(context).values.map(AlarmStore::toMap)
+      // `armed` comes from Android, not from our own list, which can outlive the real alarm.
+      AlarmStore.all(context).values.map { AlarmStore.toMap(it) + ("armed" to AlarmScheduler.isArmed(context, it)) }
     }
 
-    AsyncFunction("getLaunchAlarm") {
+    AsyncFunction("cancelAllAlarms") {
       val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
-      AlarmStore.launch(context)?.let(AlarmStore::toMap)
+      AlarmScheduler.cancelAll(context)
+    }
+
+    AsyncFunction("restoreAlarms") {
+      val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
+      AlarmScheduler.restoreAll(context)
+    }
+
+    AsyncFunction("getRingingAlarmIds") {
+      val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
+      AlarmStore.ringing(context).map { it.getString("alarmId") }
+    }
+
+    // The ring screen is not in Recents and its notification can be swiped away, so opening
+    // the app has to lead back to an alarm that is still sounding.
+    AsyncFunction("openRingingAlarm") {
+      val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
+      val ring = AlarmStore.ringing(context).lastOrNull()
+      if (ring == null || !ZoZarAlarmService.running) return@AsyncFunction false
+      context.startActivity(AlarmScheduler.ringScreen(context, ring.getString("alarmId")))
+      true
     }
 
     AsyncFunction("getPendingEvents") {
