@@ -22,10 +22,17 @@ const scrypt = promisify(scryptCallback) as (
  * N = 2^15 (32 768) required 32 MiB and crashed the Catalyst AppSail container because
  * the platform enforces a hard memory ceiling per request. N = 2^14 stays well inside
  * that ceiling while still being strong enough for a 2026 deployment. The hash format
- * embeds N, r, and p so existing hashes (of which there are none yet) remain verifiable
- * and the factor can be raised again in a future deploy without invalidating any row.
+ * embeds N, r, and p so hashes made at the old factor remain verifiable, and the factor
+ * can be raised again in a future deploy without invalidating any row.
  */
 const COST: ScryptOptions = { N: 16_384, r: 8, p: 1, maxmem: 32 * 1024 * 1024 };
+/**
+ * Verification runs at the cost stored in the row, which may be higher than today's.
+ * Accounts created at N = 2^15 need just over 32 MiB; under COST's own limit scrypt throws
+ * for them, and that was reported to the user as a wrong password. This is a ceiling, not
+ * an allocation: a current hash still uses only its ~16 MiB.
+ */
+const VERIFY_MAXMEM = 64 * 1024 * 1024;
 const KEY_BYTES = 32;
 const SALT_BYTES = 32;
 
@@ -74,7 +81,7 @@ export async function verifyPassword(password: string, stored: string | null): P
       N,
       r,
       p,
-      maxmem: COST.maxmem,
+      maxmem: VERIFY_MAXMEM,
     });
     // Lengths already match by construction, so timingSafeEqual cannot throw here.
     return timingSafeEqual(derived, expected);

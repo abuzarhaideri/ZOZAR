@@ -76,7 +76,7 @@ Appwrite owned sessions; now the API does.
 
 - Passwords hashed with `scrypt` from `node:crypto`. Chosen over argon2 and bcrypt
   because both are native modules that complicate Lambda bundling, while `node:crypto`
-  ships with the runtime. Parameters N=2^15, r=8, p=1, 32-byte random salt per password,
+  ships with the runtime. Parameters N=2^14, r=8, p=1, 32-byte random salt per password,
   verified with `timingSafeEqual`.
 - Access token: JWT, HS256 via `jose`, 15-minute expiry, held in memory on the client.
 - Refresh token: opaque 32-byte random value, only its SHA-256 hash stored. Rotated on

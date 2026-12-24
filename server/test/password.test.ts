@@ -1,3 +1,5 @@
+import { randomBytes, scryptSync } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import { hashPassword, verifyPassword } from '@/auth/password';
@@ -22,7 +24,18 @@ describe('password hashing', () => {
 
   it('encodes its parameters so the work factor can be raised later', async () => {
     const hash = await hashPassword('whatever');
-    expect(hash.split('$').slice(0, 4)).toEqual(['scrypt', '32768', '8', '1']);
+    expect(hash.split('$').slice(0, 4)).toEqual(['scrypt', '16384', '8', '1']);
+  });
+
+  it('still verifies hashes made at the previous, higher work factor', async () => {
+    // Accounts created before the factor was lowered carry N = 32768 in their row. They
+    // must keep signing in, which needs a larger maxmem than new hashes do.
+    const salt = randomBytes(32);
+    const derived = scryptSync('an older password', salt, 32, { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    const stored = ['scrypt', 32_768, 8, 1, salt.toString('base64'), derived.toString('base64')].join('$');
+
+    await expect(verifyPassword('an older password', stored)).resolves.toBe(true);
+    await expect(verifyPassword('not that password', stored)).resolves.toBe(false);
   });
 
   it('treats a migrated account with no hash as unverifiable rather than open', async () => {
