@@ -60,8 +60,12 @@ export function createApp() {
 
     const started = Date.now();
     const report = await runAllTasks();
-    console.log('[worker] run complete', { durationMs: Date.now() - started, ...report });
-    return c.json({ ok: true, durationMs: Date.now() - started, ...report });
+    // A scheduler only looks at the status, so a failed task has to show there. Running
+    // everything again is safe.
+    const ok = !Object.values(report).some((task) => 'error' in task);
+    const result = { ok, durationMs: Date.now() - started, ...report };
+    console.log('[worker] run complete', result);
+    return c.json(result, ok ? 200 : 500);
   });
 
   app.route('/auth', authRoutes);

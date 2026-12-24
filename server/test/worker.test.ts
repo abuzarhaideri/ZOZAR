@@ -264,6 +264,46 @@ suite('worker tasks', () => {
       expect(await getDatabase().select().from(schema.notificationJobs)).toHaveLength(0);
     });
 
+    it('stops reporting someone who signed out, and starts again when they return', async () => {
+      const connectionId = await connect();
+      const planId = await createPlan({ connectionId });
+      const credentials = JSON.stringify({ email: 'asha@example.com', password: 'a-sufficiently-long-password' });
+      const { body } = await request('/auth/sign-in', { method: 'POST', body: credentials });
+      // Signing out of one phone changes nothing while another is signed in.
+      await request('/auth/sign-out', { method: 'POST', body: JSON.stringify({ refreshToken: body.refreshToken }) });
+      await makeOverdue(planId);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 1 });
+      expect((await materialiseOccurrences()).queued).toBe(1);
+
+      await getDatabase().update(schema.refreshTokens).set({ revokedAt: new Date() });
+      await getDatabase().delete(schema.notificationJobs);
+      await getDatabase()
+        .update(schema.wakeOccurrences)
+        .set({ scheduledFor: new Date(Date.now() - 20 * 60_000) })
+        .where(eq(schema.wakeOccurrences.status, 'scheduled'));
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 0 });
+      expect((await materialiseOccurrences()).plansConsidered).toBe(0);
+      expect(await getDatabase().select().from(schema.notificationJobs)).toHaveLength(0);
+
+      await request('/auth/sign-in', { method: 'POST', body: credentials });
+      expect((await materialiseOccurrences()).queued).toBe(1);
+    });
+
+    it('stops reporting a phone not heard from in a week, but not one silent for days', async () => {
+      const connectionId = await connect();
+      const heardFrom = (daysAgo: number) =>
+        getDatabase().update(schema.refreshTokens).set({ createdAt: new Date(Date.now() - daysAgo * 86_400_000) });
+      const first = await createPlan({ connectionId });
+      await makeOverdue(first);
+      await heardFrom(8);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 0 });
+
+      const second = await createPlan({ connectionId, localTime: '07:10' });
+      await makeOverdue(second);
+      await heardFrom(6);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 1 });
+    });
+
     it('does not notify a revoked trusted person', async () => {
       const connectionId = await connect();
       const planId = await createPlan({ connectionId });

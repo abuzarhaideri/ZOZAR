@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
 
 import { createApp } from '@/app';
@@ -308,6 +308,20 @@ suite('realtime', () => {
       });
       expect(response.status).toBe(200);
       expect(response.body.ok).toBe(true);
+    });
+
+    it('answers 500 when a task failed, but still runs the others', async () => {
+      process.env.WORKER_TRIGGER_SECRET = 'the-real-secret';
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      await getDatabase().execute(sql`alter table notification_jobs rename to notification_jobs_away`);
+      try {
+        const response = await request('/internal/run-worker', { method: 'POST', headers: { 'X-Worker-Secret': 'the-real-secret' } });
+        expect(response.status).toBe(500);
+        expect(response.body).toMatchObject({ ok: false, deliverNotifications: { error: expect.any(String) }, sweepStaleRows: { wsConnections: expect.any(Number) } });
+      } finally {
+        await getDatabase().execute(sql`alter table notification_jobs_away rename to notification_jobs`);
+        quiet.mockRestore();
+      }
     });
   });
 

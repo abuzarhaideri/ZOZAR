@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, lt, lte, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 
 import { getDatabase, schema, type Database } from '@/db/client';
 import { generateChallenge } from '@/domain/challenge';
@@ -21,8 +21,29 @@ const BATCH = 100;
 
 export type TaskReport = Record<string, number>;
 
+/** How long a phone may go without a word before its alarms stop being watched. */
+const PHONE_SILENT_DAYS = 7;
+
 /**
- * Queues the next ring for every active plan that has none.
+ * Whether some phone may still be holding this person's alarms: signed in, and heard from
+ * lately. An app in use renews its session every quarter of an hour.
+ *
+ * Signing out takes the alarms off the phone but leaves them saved in the account, and
+ * uninstalling tells the server nothing. Without this, someone who had left would be
+ * reported to their trusted person as asleep every morning.
+ */
+function hasPhone(userId: AnyColumn | SQL) {
+  return sql`exists (
+    select 1 from ${schema.refreshTokens}
+    where ${schema.refreshTokens.userId} = ${userId}
+      and ${schema.refreshTokens.revokedAt} is null
+      and ${schema.refreshTokens.expiresAt} > now()
+      and ${schema.refreshTokens.createdAt} > now() - make_interval(days => ${PHONE_SILENT_DAYS}::int)
+  )`;
+}
+
+/**
+ * Queues the next ring for every active plan that has none and that a phone may ring.
  *
  * Routes materialise on create and edit, but a recurring plan needs a fresh occurrence
  * after each one fires, and nothing in a request path runs at that moment. This is what
@@ -46,6 +67,7 @@ export async function materialiseOccurrences(database: Database = getDatabase())
     .where(
       and(
         eq(schema.wakePlans.isActive, true),
+        hasPhone(schema.wakePlans.userId),
         // Only plans with nothing queued. A correlated NOT EXISTS keeps this to one
         // round trip instead of a query per plan.
         sql`not exists (
@@ -175,7 +197,7 @@ export async function escalateMissedWakes(database: Database = getDatabase()): P
           status: schema.connections.status,
         })
         .from(schema.connections)
-        .where(eq(schema.connections.id, plan.connectionId))
+        .where(and(eq(schema.connections.id, plan.connectionId), hasPhone(sql`${occurrence.userId}::uuid`)))
         .limit(1);
 
       // Only a still-accepted connection counts. A revoked trusted person must not be

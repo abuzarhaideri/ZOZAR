@@ -4,10 +4,17 @@
  * Not a unit test: every call here crosses the public internet, terminates TLS at
  * Catalyst, and writes to the same Postgres the app uses. It exists to answer one
  * question the unit suite cannot — does the deployed thing actually work.
+ *
+ * It makes three `e2e-…@example.com` accounts and removes everything they made. The
+ * accounts themselves stay, signed out, because the API has no way to delete one.
+ *
+ * RUN_WORKER=1 also runs the scheduled worker, which acts on EVERY account: real alarms
+ * are marked missed and reported. Leave it off unless that is wanted.
  */
 
 const BASE = process.env.API_URL;
-const WORKER_SECRET = process.env.WORKER_TRIGGER_SECRET ?? '';
+const WORKER_SECRET = process.env.RUN_WORKER === '1' ? (process.env.WORKER_TRIGGER_SECRET ?? '') : '';
+if (!BASE) throw new Error('Set API_URL to the server to check.');
 const stamp = Date.now();
 
 let passed = 0;
@@ -65,6 +72,13 @@ console.log('\nAccounts and sessions');
 const asha = await signUp('asha');
 const ravi = await signUp('ravi');
 const nosy = await signUp('nosy');
+let connectionId = null;
+let threadId = null;
+let commitmentId = null;
+let planId = null;
+let signedIn = null;
+
+try {
 check('sign-up returns a token', Boolean(asha.token) && Boolean(ravi.token), `status ${asha.status}`);
 check('sign-up persists to Aiven (3 distinct accounts)', new Set([asha.token, ravi.token, nosy.token]).size === 3);
 
@@ -76,6 +90,7 @@ check('sign-up persists to Aiven (3 distinct accounts)', new Set([asha.token, ra
   check('duplicate email is refused', dup.status === 409 || dup.status === 400, `status ${dup.status}`);
 
   const signIn = await call('/auth/sign-in', { method: 'POST', body: { email: asha.email, password: asha.password } });
+  signedIn = signIn.body?.refreshToken;
   check('sign-in works', signIn.status === 200 && Boolean(signIn.body?.accessToken), `status ${signIn.status}`);
 
   const wrong = await call('/auth/sign-in', { method: 'POST', body: { email: asha.email, password: 'wrong-password-entirely' } });
@@ -115,7 +130,6 @@ console.log('\nProfile');
 
 // ------------------------------------------------- connections (friend request)
 console.log('\nFriend requests');
-let connectionId = null;
 {
   const invite = await call('/v1/connections', { method: 'POST', token: asha.token, body: { email: ravi.email } });
   connectionId = invite.body?.connection?.id ?? null;
@@ -140,7 +154,6 @@ let connectionId = null;
 
 // ---------------------------------------------------------------- chat
 console.log('\nChat');
-let threadId = null;
 {
   const threads = await call('/v1/chat/threads', { token: asha.token });
   threadId = threads.body?.threads?.[0]?.id ?? null;
@@ -162,7 +175,6 @@ let threadId = null;
 
 // ---------------------------------------------------------------- commitments
 console.log('\nCommitments');
-let commitmentId = null;
 {
   const created = await call('/v1/commitments', {
     method: 'POST', token: asha.token,
@@ -180,7 +192,6 @@ let commitmentId = null;
 
 // ---------------------------------------------------------------- alarms
 console.log('\nWake plans (the alarm itself)');
-let planId = null;
 {
   const plan = await call('/v1/wake-plans', {
     method: 'POST', token: asha.token,
@@ -207,6 +218,15 @@ let planId = null;
     const foreign = await call(`/v1/wake-plans/${planId}`, { method: 'PATCH', token: nosy.token, body: { localTime: '03:00' } });
     check('another user cannot edit your alarm', foreign.status === 404, `status ${foreign.status}`);
   }
+
+  if (planId) {
+    const rang = new Date(Date.now() - 60_000).toISOString();
+    const up = await call(`/v1/wake-plans/${planId}/confirm-ring`, { method: 'POST', token: asha.token, body: { scheduledFor: rang, at: rang } });
+    check('getting up is recorded', up.status === 200 && up.body?.occurrence?.status === 'confirmed', `status ${up.status}`);
+  }
+
+  const missed = await call('/v1/missed-wakes', { token: ravi.token });
+  check('missed alarms can be asked for', missed.status === 200 && Array.isArray(missed.body?.missedWakes), `status ${missed.status}`);
 
   const occurrences = await call('/v1/wake-occurrences', { token: asha.token });
   check('wake occurrences endpoint responds', occurrences.status === 200, `status ${occurrences.status}`);
@@ -244,8 +264,25 @@ console.log('\nScheduled worker');
     check('the worker runs with the right secret', run.status === 200 && run.body?.ok === true, `status ${run.status}`);
     if (run.body) console.log(`        report: ${JSON.stringify(run.body)}`);
   } else {
-    console.log('  SKIP  worker run (no WORKER_TRIGGER_SECRET in env)');
+    console.log('  SKIP  worker run (needs RUN_WORKER=1 and WORKER_TRIGGER_SECRET)');
   }
+}
+
+} finally {
+  // ------------------------------------------------------------ tidying up
+  console.log('\nTidying up');
+  const remove = async (what, path, options) => {
+    const r = await call(path, options).catch((error) => ({ status: error.message }));
+    check(`${what} removed`, r.status === 204 || r.status === 200, `status ${r.status}`);
+  };
+  if (planId) await remove('the alarm', `/v1/wake-plans/${planId}`, { method: 'DELETE', token: asha.token });
+  if (commitmentId) await remove('the commitment', `/v1/commitments/${commitmentId}`, { method: 'DELETE', token: asha.token });
+  if (connectionId) await remove('the connection', `/v1/connections/${connectionId}`, { method: 'DELETE', token: asha.token });
+  await remove('the device token', '/v1/device-tokens', { method: 'DELETE', token: asha.token, body: { token: `e2e-token-${stamp}` } });
+  for (const refreshToken of [signedIn, asha.refreshToken, ravi.refreshToken, nosy.refreshToken]) {
+    if (refreshToken) await remove('a session', '/auth/sign-out', { method: 'POST', body: { refreshToken } });
+  }
+  console.log(`  Left behind, signed out: ${[asha, ravi, nosy].map((account) => account.email).join(', ')}`);
 }
 
 console.log(`\n${'='.repeat(60)}`);
