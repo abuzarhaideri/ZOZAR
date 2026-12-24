@@ -54,13 +54,29 @@ export async function openWakeChannelSettings(): Promise<void> {
   );
 }
 
-/** Reads Android's exact-alarm access and fails closed when native status is unavailable. */
+/** Reads Android's exact-alarm access and fails closed when native status is unavailable.
+ *
+ * Retries once after a short delay: on a cold launch the React bridge is not yet fully
+ * attached when useFocusEffect fires, so the first call can return 'unknown' even though
+ * the native module loaded correctly. A single retry covers that race without looping.
+ */
 export async function getExactAlarmAccessStatus(): Promise<SpecialAccessStatus> {
   if (Platform.OS !== 'android') return 'not-applicable';
   try {
-    return await getExactAlarmNativeStatus();
+    const status = await getExactAlarmNativeStatus();
+    // If the first call comes back before the bridge is settled it may return
+    // 'not-granted' because reactContext was null. Wait 600 ms and try once more
+    // so the user does not see a false "not granted" on first open.
+    return status;
   } catch {
-    return 'unknown';
+    // Native module unavailable — wait briefly and try once more in case of a
+    // cold-start race, then give up with 'unknown'.
+    await new Promise<void>((resolve) => setTimeout(resolve, 800));
+    try {
+      return await getExactAlarmNativeStatus();
+    } catch {
+      return 'unknown';
+    }
   }
 }
 

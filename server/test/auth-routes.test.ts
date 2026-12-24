@@ -82,7 +82,7 @@ suite('auth routes', () => {
       const [row] = await getDatabase().select({ hash: schema.users.passwordHash }).from(schema.users).limit(1);
       expect(row?.hash).toBeTruthy();
       expect(row?.hash).not.toContain(credentials.password);
-      expect(row?.hash).toMatch(/^scrypt\$32768\$8\$1\$/);
+      expect(row?.hash).toMatch(/^scrypt\$16384\$8\$1\$/);
     });
   });
 

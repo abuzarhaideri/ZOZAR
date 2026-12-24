@@ -63,7 +63,7 @@ export default function SignUpScreen() {
     );
   }
 
-  const passwordShort = password.length > 0 && password.length < 8;
+  const passwordShort = password.length > 0 && password.length < 12;
 
   return (
     <Screen bottomInset>
@@ -105,7 +105,7 @@ export default function SignUpScreen() {
         label="Password"
         value={password}
         onChangeText={setPassword}
-        placeholder="At least 8 characters"
+        placeholder="At least 12 characters"
         secureTextEntry={!showPassword}
         autoCapitalize="none"
         autoCorrect={false}
@@ -117,7 +117,7 @@ export default function SignUpScreen() {
       {/* A neutral hint, not an error: a password being typed is not yet wrong. */}
       {passwordShort ? (
         <Text style={local.hint}>
-          {`${8 - password.length} more ${8 - password.length === 1 ? 'character' : 'characters'} needed.`}
+          {`${12 - password.length} more ${12 - password.length === 1 ? 'character' : 'characters'} needed.`}
         </Text>
       ) : null}
       <Touchable
@@ -142,7 +142,7 @@ export default function SignUpScreen() {
         <PrimaryButton
           label="Create account"
           onPress={() => void handleSignUp()}
-          disabled={!name.trim() || !email.includes('@') || password.length < 8}
+          disabled={!name.trim() || !email.includes('@') || password.length < 12}
           busy={busy}
         />
       </View>
