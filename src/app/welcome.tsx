@@ -87,7 +87,7 @@ export default function WelcomeRoute() {
   // stated, not hidden, because this is the screen people glance at before sleeping.
   const scheduleNote =
     wake && schedule === 'error'
-      ? 'This alarm could not be set on this phone. Open it from Wake to try again.'
+      ? 'This alarm is not ready on this phone. Open Wake to see why.'
       : wake && schedule !== 'scheduled'
         ? 'Not confirmed on this phone yet.'
         : null;

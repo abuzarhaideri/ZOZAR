@@ -120,11 +120,10 @@ export default function SignUpScreen() {
         onSubmitEditing={() => void handleSignUp()}
       />
       {/* A neutral hint, not an error: a password being typed is not yet wrong. */}
-      {passwordShort ? (
-        <Text style={local.hint}>
-          {`${12 - password.length} more ${12 - password.length === 1 ? 'character' : 'characters'} needed.`}
-        </Text>
-      ) : null}
+      <Text style={local.hint}>
+        {passwordShort ? `${12 - password.length} more ${12 - password.length === 1 ? 'character' : 'characters'} needed. ` : ''}
+        Keep it somewhere safe. ZO-ZAR cannot reset a forgotten password.
+      </Text>
       <Touchable
         accessibilityRole="button"
         accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}

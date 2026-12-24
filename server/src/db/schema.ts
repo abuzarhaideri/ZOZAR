@@ -15,9 +15,8 @@ import {
 } from 'drizzle-orm/pg-core';
 
 /**
- * Appwrite enforced these value sets through column enums and row permissions. Postgres
- * enums keep the same guarantees at the storage layer, so an invalid status cannot be
- * written even by a buggy route.
+ * Enums hold these value sets at the storage layer, so an invalid status cannot be written
+ * even by a buggy route.
  */
 export const commitmentStatus = pgEnum('commitment_status', ['planned', 'completed', 'archived']);
 export const wakeScheduleType = pgEnum('wake_schedule_type', ['once', 'daily', 'weekly']);
@@ -47,19 +46,10 @@ const createdAt = timestamp('created_at', { withTimezone: true }).notNull().defa
 const updatedAt = timestamp('updated_at', { withTimezone: true }).notNull().defaultNow();
 
 /**
- * Credentials and profile in one table. Appwrite split these across its account service
- * and a `profiles` row; merging them removes a join from the hot auth path, which matters
- * when the connection budget is 20.
+ * Credentials and profile in one table, which saves a join on the hot auth path. That
+ * matters when the connection budget is 20.
  *
- * `password_hash` is nullable on purpose: accounts migrated from Appwrite arrive without
- * one, because Appwrite does not expose password hashes. Those rows carry
- * `password_reset_required` and are routed into a set-password flow at sign-in.
- *
- * A null hash must not be claimable by anyone who merely knows the email address, or the
- * migration would hand out account takeovers. The migration script therefore issues a
- * single-use claim token per migrated account, stores only its hash here, and prints the
- * tokens for out-of-band delivery. Setting a password requires presenting one. The token
- * expires so an unclaimed account does not stay claimable forever.
+ * `password_hash` may be null, and an account without one cannot be signed in to.
  */
 export const users = pgTable(
   'users',
@@ -67,6 +57,8 @@ export const users = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     email: varchar('email', { length: 320 }).notNull(),
     passwordHash: text('password_hash'),
+    // Unused, with the two claim columns: they were for a migration that never ran. Still
+    // here because the database has them, and dropping columns is not worth a risky release.
     passwordResetRequired: boolean('password_reset_required').notNull().default(false),
     claimTokenHash: varchar('claim_token_hash', { length: 64 }),
     claimTokenExpiresAt: timestamp('claim_token_expires_at', { withTimezone: true }),
@@ -164,7 +156,7 @@ export const wakePlans = pgTable(
 );
 
 /**
- * `challenge_payload` is jsonb rather than Appwrite's varchar(4096), so challenge shapes
+ * `challenge_payload` is jsonb rather than text, so challenge shapes
  * can be queried and validated instead of parsed by every reader.
  */
 export const wakeOccurrences = pgTable(
@@ -287,7 +279,7 @@ export const deviceTokens = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     token: text('token').notNull(),
     // FCM tokens exceed Postgres's btree index key limit, so uniqueness is enforced on a
-    // hash. Appwrite needed the same trick for the same reason.
+    // hash.
     tokenHash: varchar('token_hash', { length: 64 }).notNull(),
     platform: devicePlatform('platform').notNull().default('android'),
     deviceName: varchar('device_name', { length: 128 }),
@@ -328,7 +320,7 @@ export const notificationJobs = pgTable(
 );
 
 /**
- * Registry for API Gateway WebSocket connections, replacing Appwrite Realtime. Rows are
+ * Registry for API Gateway WebSocket connections. Rows are
  * written on $connect and deleted on $disconnect; a stale row is harmless because posting
  * to a dead connection returns 410 Gone, which the publisher treats as a delete signal.
  */

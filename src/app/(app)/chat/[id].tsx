@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useLocalSearchParams } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -8,7 +8,6 @@ import { useZOZARStore } from '@/components/zo-zar-store';
 import { useWhileVisible } from '@/hooks/use-while-visible';
 import { Touchable } from '@/components/motion';
 import { IconSize, MaxContentWidth, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
-import { createVoiceNotePlayer, VoiceNoteRecorder } from '@/services/voice-recorder-service';
 
 /** How long a new message can take to appear in a conversation that is open. */
 const CHECK_EVERY_MS = 5_000;
@@ -28,7 +27,7 @@ export default function ChatRoute() {
 function Conversation({ id }: { id: string | undefined }) {
   const { styles, theme } = useZOZARTheme();
   const chat = useMemo(() => makeChatStyles(theme), [theme]);
-  const { messages: held, messagesOf, members, alarmsKnown, chatRetention, loadMessages, refreshCircle, addMessage, addVoiceMessage, setChatRetention } = useZOZARStore();
+  const { messages: held, messagesOf, members, alarmsKnown, chatRetention, loadMessages, refreshCircle, addMessage, setChatRetention } = useZOZARStore();
   const member = members.find((item) => item.id === id && item.status === 'Accepted');
   // The store holds one conversation at a time. Until this one arrives, the last one's
   // messages must not appear under this person's name.
@@ -39,17 +38,13 @@ function Conversation({ id }: { id: string | undefined }) {
   const [known, setKnown] = useState(member);
   if (member && member !== known) setKnown(member);
   const [draft, setDraft] = useState('');
-  const [recording, setRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const recorder = useRef(new VoiceNoteRecorder()).current;
   const scroller = useRef<ScrollView>(null);
   /** Whether the newest message is in view. Someone reading back is not pulled away from it. */
   const atEnd = useRef(true);
-  const players = useRef(new Map<string, ReturnType<typeof createVoiceNotePlayer>>()).current;
   const send = async () => {
     if (!draft.trim() || !id || sending) return;
     const body = draft.trim();
@@ -63,15 +58,6 @@ function Conversation({ id }: { id: string | undefined }) {
     }
     finally { setSending(false); }
   };
-  const playVoice = (messageId: string, uri?: string) => {
-    if (!uri) return;
-    const player = players.get(messageId) ?? createVoiceNotePlayer(uri);
-    players.set(messageId, player);
-    player.seekTo(0);
-    player.play();
-  };
-  const recordVoice = async () => { try { setError(null); if (!recording) { await recorder.start(); setRecordingSeconds(0); setRecording(true); } else if (id) { const artifact = await recorder.stop(); setRecording(false); await addVoiceMessage(id, artifact); } } catch (caught) { setRecording(false); setError(caught instanceof Error ? caught.message : 'The voice note could not be sent.'); } };
-  const cancelVoice = async () => { await recorder.cancel(); setRecording(false); setRecordingSeconds(0); };
   useWhileVisible(
     async () => {
       if (!id) return;
@@ -85,16 +71,7 @@ function Conversation({ id }: { id: string | undefined }) {
     CHECK_EVERY_MS,
     id,
   );
-  useEffect(() => {
-    if (!recording) return undefined;
-    const timer = setInterval(() => setRecordingSeconds((seconds) => {
-      if (seconds >= 29) { void recordVoice(); return 30; }
-      return seconds + 1;
-    }), 1000);
-    return () => clearInterval(timer);
-  }, [recording]);
-  useEffect(() => () => { void recorder.cancel(); players.forEach((player) => player.release()); players.clear(); }, [players, recorder]);
-  const canSend = !!draft.trim() && !sending && !recording;
+  const canSend = !!draft.trim() && !sending;
   const name = known?.name ?? 'Conversation';
   return (
     <SafeAreaView style={[chat.safeArea, { backgroundColor: theme.background }]} edges={['top', 'bottom', 'left', 'right']}>
@@ -161,35 +138,6 @@ function Conversation({ id }: { id: string | undefined }) {
             }
             const mine = message.author === 'me';
             const who = mine ? 'You' : name;
-            if (message.kind === 'voice') {
-              return (
-                <View key={message.id} style={[chat.voice, mine ? chat.voiceMine : chat.voiceTheirs]}>
-                  <Touchable
-                    accessibilityRole="button"
-                    accessibilityLabel={`Play ${message.body || 'voice note'} from ${who}, ${message.timestamp}`}
-                    accessibilityState={{ disabled: !message.voiceUri }}
-                    disabled={!message.voiceUri}
-                    onPress={() => playVoice(message.id, message.voiceUri)}
-                    rippleColor={theme.surfaceStrong}
-                    borderless
-                    style={chat.iconButton}
-                  >
-                    <Icon as={Icons.play} size={IconSize.md} color={theme.text} />
-                  </Touchable>
-                  <View style={chat.wave} accessible={false} importantForAccessibility="no-hide-descendants">
-                    {WAVE.map((height, index) => (
-                      <View key={index} style={[chat.waveBar, { height }]} />
-                    ))}
-                  </View>
-                  <View style={chat.voiceMeta} accessible={false} importantForAccessibility="no-hide-descendants">
-                    <Text style={chat.voiceText} numberOfLines={1}>
-                      {message.body || 'Voice note'}
-                    </Text>
-                    <Text style={chat.time}>{message.timestamp}</Text>
-                  </View>
-                </View>
-              );
-            }
             return (
               <View
                 key={message.id}
@@ -213,56 +161,24 @@ function Conversation({ id }: { id: string | undefined }) {
             </View>
           ) : null}
 
-          {recording ? (
-            <View style={chat.recordingRow}>
-              {/* Not a live region: it changes every second and would talk over the Stop button. */}
-              <Text style={chat.recordingText}>
-                Recording, 0:{String(recordingSeconds).padStart(2, '0')} of 0:30
-              </Text>
-              <Touchable
-                accessibilityRole="button"
-                accessibilityLabel="Discard this recording"
-                onPress={() => void cancelVoice()}
-                rippleColor={theme.surfaceStrong}
-                style={chat.textAction}
-              >
-                <Text style={chat.textActionLabel}>Discard</Text>
-              </Touchable>
-            </View>
-          ) : null}
-
           {ended ? (
             <Text style={chat.ended}>
               You two are no longer connected. You can read this conversation, but not add to it.
             </Text>
           ) : (
           <View style={chat.composer}>
-            <Touchable
-              accessibilityRole="button"
-              accessibilityLabel={recording ? 'Stop recording and send' : 'Record a voice note'}
-              onPress={() => void recordVoice()}
-              rippleColor={theme.surfaceStrong}
-              style={[chat.recordButton, recording && chat.recordButtonActive]}
-            >
-              <Icon
-                as={recording ? Icons.stop : Icons.mic}
-                size={IconSize.md}
-                color={recording ? theme.error : theme.text}
-              />
-            </Touchable>
-
             <TextInput
               accessibilityLabel="Message"
               value={draft}
               onChangeText={setDraft}
               onSubmitEditing={() => void send()}
-              placeholder={recording ? 'Finish recording first' : 'A few kind words'}
+              placeholder="A few kind words"
               placeholderTextColor={theme.subtle}
               style={chat.input}
               multiline
               submitBehavior="submit"
               returnKeyType="send"
-              editable={!recording && !sending}
+              editable={!sending}
             />
 
             <Touchable
@@ -331,10 +247,6 @@ function Conversation({ id }: { id: string | undefined }) {
   );
 }
 
-/** A static, decorative waveform. It is the same for every note: drawing real amplitude
- *  would need data the recorder does not keep, and a fake per-note shape would imply it. */
-const WAVE = [7, 13, 22, 11, 27, 18, 8, 20, 26, 14, 8, 19, 25, 12, 7, 16, 22, 9];
-
 const makeChatStyles = (theme: Theme) =>
   StyleSheet.create({
     safeArea: { flex: 1 },
@@ -384,42 +296,10 @@ const makeChatStyles = (theme: Theme) =>
     messageText: { ...Type.body, color: theme.text },
     time: { ...Type.caption, color: theme.subtle },
 
-    voice: {
-      maxWidth: '92%',
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: Spacing.sm,
-      backgroundColor: theme.surface,
-      borderRadius: 16,
-      paddingVertical: Spacing.xs,
-      paddingLeft: Spacing.xs,
-      paddingRight: Spacing.lg,
-    },
-    voiceTheirs: { alignSelf: 'flex-start' },
-    voiceMine: { alignSelf: 'flex-end' },
-    wave: { flexDirection: 'row', alignItems: 'center', gap: 3, flexShrink: 1, overflow: 'hidden' },
-    waveBar: { width: 3, borderRadius: 3, backgroundColor: theme.textSecondary },
-    voiceMeta: { flexShrink: 0, maxWidth: 140 },
-    voiceText: { ...Type.caption, color: theme.text },
-
     errorBox: { backgroundColor: theme.errorSurface, borderRadius: Radius.row, padding: Spacing.md, marginBottom: Spacing.sm },
     errorText: { ...Type.caption, color: theme.error },
-    recordingRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: Spacing.md },
-    recordingText: { ...Type.callout, color: theme.error, flexShrink: 1 },
-    textAction: { minHeight: MinTarget, justifyContent: 'center', paddingHorizontal: Spacing.sm },
-    textActionLabel: { ...Type.action, color: theme.textSecondary },
-
     ended: { ...Type.callout, color: theme.textSecondary, paddingVertical: Spacing.lg },
     composer: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.sm, paddingVertical: Spacing.md },
-    recordButton: {
-      width: MinTarget,
-      height: MinTarget,
-      borderRadius: Radius.row,
-      backgroundColor: theme.surface,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    recordButtonActive: { backgroundColor: theme.errorSurface },
     input: {
       ...Type.body,
       flex: 1,

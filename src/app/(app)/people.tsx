@@ -196,13 +196,9 @@ export default function PeopleRoute() {
           </View>
 
           {shownNote.state === 'message' ? (
-            shownNote.message.kind === 'voice' ? (
-              <Text style={local.notePrompt}>Sent you a voice message.</Text>
-            ) : (
-              <Text style={local.quote} numberOfLines={6}>
-                {`“${shownNote.message.body}”`}
-              </Text>
-            )
+            <Text style={local.quote} numberOfLines={6}>
+              {`“${shownNote.message.body}”`}
+            </Text>
           ) : shownNote.state === 'empty' ? (
             <Text style={local.notePrompt}>Say goodnight to {firstName(noteMember.name)}.</Text>
           ) : null}

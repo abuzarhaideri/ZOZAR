@@ -8,13 +8,10 @@ import {
   readStoredRefreshToken,
   readStoredUser,
   refreshSession,
-  uploadToPresignedUrl,
   type AuthSession,
   type StoredUser,
 } from '@/lib/api-client';
 import type { MissedWake } from '@/lib/missed-wakes';
-import type { PushTokenRegistration } from '@/services/push-token-service';
-import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
 import type { WakeSoundKey } from '@/types/domain';
 import type {
   ChatRetention,
@@ -34,9 +31,7 @@ import { UNPROTECTED_LABEL } from './zo-zar-repository';
 /**
  * The ZO-ZAR API implementation of `ZOZARRepository`.
  *
- * This is the whole point of that interface existing: the backend moved from Appwrite to
- * a self-owned API without a single screen changing. Every shape the UI consumes is
- * produced here, so the server is free to speak its own vocabulary — snake_case tables,
+ * Every shape the UI consumes is produced here, so the server is free to speak its own vocabulary — snake_case tables,
  * ISO instants, 24-hour times — while the UI keeps the display-ready strings it was
  * written against.
  */
@@ -101,8 +96,6 @@ type ServerMessage = {
   senderId: string;
   type: 'text' | 'voice' | 'system';
   body: string | null;
-  voiceKey: string | null;
-  voiceDurationSeconds: number | null;
   createdAt: string;
   expiresAt: string;
 };
@@ -297,25 +290,6 @@ export class RestRepository implements ZOZARRepository {
     this.userId = null;
     this.threads.clear();
     await clearSession();
-  }
-
-  async updateProfilePhoto(uri: string): Promise<string> {
-    const contentType = uri.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-    const presigned = await apiRequest<{ key: string; uploadUrl: string }>('/v1/uploads', {
-      method: 'POST',
-      body: JSON.stringify({ kind: 'profile-photo', contentType }),
-    });
-
-    await uploadToPresignedUrl(presigned.uploadUrl, uri, contentType);
-    await apiRequest('/v1/uploads/profile-photo', {
-      method: 'POST',
-      body: JSON.stringify({ key: presigned.key }),
-    });
-
-    const { downloadUrl } = await apiRequest<{ downloadUrl: string }>(
-      `/v1/uploads/download?key=${encodeURIComponent(presigned.key)}`,
-    );
-    return downloadUrl;
   }
 
   async listCommitments(): Promise<RepositoryCommitment[]> {
@@ -526,31 +500,16 @@ export class RestRepository implements ZOZARRepository {
     const { messages, retention } = await apiRequest<{ messages: ServerMessage[]; retention: ChatRetention }>(
       `/v1/chat/threads/${resolved}/messages`,
     );
-    return { messages: await Promise.all(messages.map((message) => this.mapMessage(message))), retention };
+    return { messages: messages.map((message) => this.mapMessage(message)), retention };
   }
 
-  private async mapMessage(message: ServerMessage): Promise<RepositoryChatMessage> {
-    let voiceUri: string | undefined;
-    if (message.type === 'voice' && message.voiceKey) {
-      try {
-        const { downloadUrl } = await apiRequest<{ downloadUrl: string }>(
-          `/v1/uploads/download?key=${encodeURIComponent(message.voiceKey)}`,
-        );
-        voiceUri = downloadUrl;
-      } catch {
-        // An expired or swept recording leaves the bubble in place without audio, rather
-        // than failing the whole conversation load.
-        voiceUri = undefined;
-      }
-    }
-
+  private mapMessage(message: ServerMessage): RepositoryChatMessage {
     return {
       id: message.id,
       body: message.body ?? (message.type === 'voice' ? 'Voice note' : ''),
       timestamp: displayTime(message.createdAt),
       author: message.senderId === this.userId ? 'me' : 'them',
-      kind: message.type,
-      voiceUri,
+      kind: message.type === 'system' ? 'system' : 'text',
       expiresAt: message.expiresAt,
     };
   }
@@ -570,40 +529,6 @@ export class RestRepository implements ZOZARRepository {
       { method: 'POST', body: JSON.stringify({ body }) },
     );
     return this.mapMessage(message);
-  }
-
-  async sendVoiceNote(threadId: string, artifact: VoiceNoteArtifact): Promise<void> {
-    const resolved = await this.resolveThread(threadId);
-
-    const presigned = await apiRequest<{ key: string; uploadUrl: string }>('/v1/uploads', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: 'voice-note',
-        contentType: artifact.mimeType,
-        threadId: resolved,
-      }),
-    });
-
-    // Straight to S3, so the Lambda never buffers the recording.
-    await uploadToPresignedUrl(presigned.uploadUrl, artifact.uri, artifact.mimeType);
-
-    await apiRequest('/v1/uploads/voice-note', {
-      method: 'POST',
-      body: JSON.stringify({
-        key: presigned.key,
-        durationSeconds: Math.max(1, Math.round(artifact.durationSeconds)),
-      }),
-    });
-  }
-
-  async upsertDeviceToken(registration: PushTokenRegistration): Promise<void> {
-    await apiRequest('/v1/device-tokens', {
-      method: 'POST',
-      body: JSON.stringify({
-        token: registration.nativeDeviceToken,
-        platform: registration.platform,
-      }),
-    });
   }
 }
 

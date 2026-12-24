@@ -15,6 +15,7 @@ import { Touchable, announce, webActiveThumb } from '@/components/motion';
 import { IconSize, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
 import { isProtected } from '@/components/zo-zar-repository';
 import { useZOZARStore, type WakePlan } from '@/components/zo-zar-store';
+import { usePermissionErrorCleared } from '@/hooks/use-permission-error-cleared';
 import { isPermissionProblem } from '@/lib/alarm-schedule';
 import { clockParts } from '@/lib/time';
 import { scheduleWakeSoundTest } from '@/services/notification-service';
@@ -66,6 +67,7 @@ export default function WakeRoute() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [alarmConfig, setAlarmConfig] = useState<AlarmEditorValue>(() => createAlarmEditorValue(null, commitments, members));
   const [error, setError] = useState<string | null>(null);
+  usePermissionErrorCleared(error, () => setError(null));
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);

@@ -33,6 +33,19 @@ class ZoZarExactAlarmModule : Module() {
       if (manager.canUseFullScreenIntent()) "granted" else "not-granted"
     }
 
+    // Asked of Android itself. Reading it off a notification channel goes wrong for good once
+    // someone has changed that channel in Android's settings.
+    AsyncFunction("getDoNotDisturbAccessStatus") {
+      val context = appContext.reactContext ?: return@AsyncFunction "unknown"
+      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return@AsyncFunction "unknown"
+      if (manager.isNotificationPolicyAccessGranted) "granted" else "not-granted"
+    }
+
+    AsyncFunction("isAlarmCategoryOff") {
+      val context = appContext.reactContext ?: return@AsyncFunction false
+      ZoZarAlarmService.categoryOff(context)
+    }
+
     AsyncFunction("isSilencedByDoNotDisturb") {
       val context = appContext.reactContext ?: return@AsyncFunction false
       AlarmScheduler.silencedByDoNotDisturb(context)

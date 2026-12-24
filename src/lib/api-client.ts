@@ -5,9 +5,8 @@ import * as SecureStore from 'expo-secure-store';
 /**
  * HTTP client for the ZO-ZAR API.
  *
- * Replaces the Appwrite SDK. Appwrite managed sessions inside its own client; now the app
- * owns them, which means three things live here: the access token, the refresh token, and
- * the rules for renewing one with the other.
+ * The app owns its session, so three things live here: the access token, the refresh token,
+ * and the rules for renewing one with the other.
  *
  * The access token is kept in memory only. Writing it to storage would leave a bearer
  * credential on disk for no benefit, since it expires in fifteen minutes and can always be
@@ -27,7 +26,6 @@ const RENEW_SKEW_SECONDS = 60;
 export type ApiErrorCode =
   | 'invalid_request'
   | 'invalid_credentials'
-  | 'password_reset_required'
   | 'email_taken'
   | 'unauthorized'
   | 'forbidden'
@@ -120,7 +118,7 @@ export async function readStoredUser(): Promise<StoredUser | null> {
   }
 }
 
-/** Adopts a freshly issued session: tokens from sign-in, sign-up, or account claim. */
+/** Adopts a freshly issued session: tokens from sign-in or sign-up. */
 export async function adoptSession(session: AuthSession): Promise<void> {
   sessionNumber += 1;
   refreshInFlight = null;
@@ -281,30 +279,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
   return parse<T>(response);
 }
 
-/** Unauthenticated endpoints: sign-up, sign-in, refresh, claim, sign-out. */
+/** Unauthenticated endpoints: sign-up, sign-in, refresh, sign-out. */
 export async function apiPublic<T>(path: string, body: unknown, timeoutMs?: number): Promise<T> {
   return parse<T>(await exchange(path, { method: 'POST', body: JSON.stringify(body) }, timeoutMs));
-}
-
-/**
- * Uploads a local file to a presigned S3 URL.
- *
- * The body goes straight to S3, not through the API, so the Lambda never buffers a
- * multi-megabyte recording — which both keeps it inside its memory budget and avoids
- * paying for the transfer twice. The Content-Type must match what was signed, or S3
- * rejects the signature.
- */
-export async function uploadToPresignedUrl(uploadUrl: string, fileUri: string, contentType: string): Promise<void> {
-  const file = await fetch(fileUri);
-  const blob = await file.blob();
-
-  const response = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': contentType },
-    body: blob,
-  });
-
-  if (!response.ok) {
-    throw new ApiError('internal', `Upload failed with status ${response.status}.`, response.status);
-  }
 }

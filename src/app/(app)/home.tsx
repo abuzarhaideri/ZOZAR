@@ -17,6 +17,7 @@ import {
   useZOZARTheme,
 } from '@/components/zo-zar-ui';
 import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { usePermissionErrorCleared } from '@/hooks/use-permission-error-cleared';
 import { isPermissionProblem, nextRing } from '@/lib/alarm-schedule';
 import {
   dayPart,
@@ -120,6 +121,7 @@ export default function WakeHomeRoute() {
   const [heldId, setHeldId] = useState<string | null>(null);
   const [toggling, setToggling] = useState(false);
   const [toggleError, setToggleError] = useState<string | null>(null);
+  usePermissionErrorCleared(toggleError, () => setToggleError(null));
 
   // The hold only matters while the thumb is here. Once you leave, the dial goes back to
   // featuring the alarm that rings soonest.
@@ -180,7 +182,7 @@ export default function WakeHomeRoute() {
     if (!plan && !alarmsKnown) return hydrationError && !isHydrating ? 'Your alarms did not load.' : 'Checking your alarms.';
     if (!plan) return part === 'morning' || part === 'afternoon' ? 'No alarm set yet.' : 'Nothing set for the morning.';
     if (!enabled) return 'This alarm is off.';
-    if (blocked) return 'This alarm can’t ring yet.';
+    if (blocked) return 'This alarm isn’t ready yet.';
     if (part === 'morning') return firstName ? `Good morning, ${firstName}.` : 'Good morning.';
     if (part === 'afternoon') return 'Plan a softer start.';
     return 'A softer start.';
@@ -237,7 +239,7 @@ export default function WakeHomeRoute() {
 
   // A change that just failed is what the person is looking at; a standing problem waits.
   const problem = toggleError ?? (blocked ? device?.error ?? 'This phone could not set the alarm.' : null);
-  const problemTitle = blocked ? 'This alarm can’t ring yet' : 'That did not change';
+  const problemTitle = blocked ? 'This alarm isn’t ready yet' : 'That did not change';
 
   const switchLabel = plan ? `Wake alarm at ${displayTime(plan.time)}` : 'Wake alarm';
 
@@ -290,11 +292,11 @@ export default function WakeHomeRoute() {
                 : !enabled
                   ? 'This alarm is off.'
                   : blocked
-                    ? 'This alarm cannot ring yet.'
+                    ? 'This alarm is not ready yet.'
                     : 'This alarm is on.'
             }
           >
-            {until !== null ? `${describeDuration(until)} from now` : !enabled ? 'Off' : blocked ? 'Can’t ring yet' : 'On'}
+            {until !== null ? `${describeDuration(until)} from now` : !enabled ? 'Off' : blocked ? 'Not ready yet' : 'On'}
           </Text>
           <View style={local.switchTarget}>
             <Switch

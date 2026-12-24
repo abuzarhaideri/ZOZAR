@@ -25,10 +25,8 @@ import {
   scheduleWakeNotifications,
 } from '@/services/notification-service';
 import { clearOfflineData, readOfflineData, saveOfflineData, type OfflineData } from '@/services/offline-cache';
-import { getWakePermissionStatus } from '@/services/permission-onboarding';
-import { ensureNotificationsReady } from '@/services/push-token-service';
+import { getWakePermissionStatus, isAllowed } from '@/services/permission-onboarding';
 import { hasCompletedPermissionSetup, markPermissionSetupComplete } from '@/services/setup-state';
-import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
 
 import {
   createZOZARRepository,
@@ -64,7 +62,6 @@ type AppStore = {
   setupHydrated: boolean;
   permissionsSetupComplete: boolean;
   userName: string;
-  profilePhotoUri?: string;
   commitments: Commitment[];
   wakePlans: WakePlan[];
   wakeOccurrences: RepositoryWakeOccurrence[];
@@ -86,7 +83,6 @@ type AppStore = {
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (name: string, email: string, password: string) => Promise<RepositoryAuthResult>;
   signOut: () => Promise<void>;
-  updateProfilePhoto: (uri: string) => Promise<void>;
   toggleCommitment: (id: string) => Promise<void>;
   addCommitment: (title: string, time: string, startsAt?: Date) => Promise<void>;
   updateCommitment: (id: string, title: string, startsAt: Date) => Promise<void>;
@@ -99,7 +95,6 @@ type AppStore = {
   loadMessages: (threadOrMemberId: string) => Promise<void>;
   setChatRetention: (threadOrMemberId: string, retention: ChatRetention) => Promise<void>;
   addMessage: (threadOrMemberId: string, body: string) => Promise<void>;
-  addVoiceMessage: (threadOrMemberId: string, artifact: VoiceNoteArtifact) => Promise<void>;
   /** Sends what happened on the ringing screen. False while some of it is still waiting. */
   syncWakeEvents: () => Promise<boolean>;
   updateWakePlan: (id: string, input: Partial<RepositoryWakePlanInput>) => Promise<WakePlan>;
@@ -136,15 +131,23 @@ function wakeNotificationInput(plan: WakePlan) {
     fireAt: nextRing(plan) ?? undefined,
     recurrence,
     title: 'Wake up, ZO-ZAR',
-    body: 'Complete your wake task to confirm you are awake.',
   };
 }
 
 const SILENCED =
   'Do Not Disturb is set to silence alarms on this phone, so this alarm would make no sound. Allow alarms in your phone’s Do Not Disturb settings.';
 
-/** What to say about an alarm Android holds: set, unless it would ring without a sound. */
+const NOTHING_ON_SCREEN =
+  'Notifications are off for ZO-ZAR, so this alarm would ring with nothing on the screen to stop it. Allow them in alarm permissions.';
+
+const CATEGORY_OFF =
+  '“ZO-ZAR wake alarm” is turned off in ZO-ZAR’s notification settings, so this alarm would ring with nothing on the screen to stop it. Turn it on in alarm permissions.';
+
+/** What to say about an alarm Android holds: set, unless it would ring unseen or unheard. */
 async function armedState(): Promise<DeviceScheduleState> {
+  const access = await getWakePermissionStatus().catch(() => null);
+  if (access && !isAllowed(access.notifications)) return { status: 'error', error: NOTHING_ON_SCREEN };
+  if (access?.alarmCategoryOff) return { status: 'error', error: CATEGORY_OFF };
   const silenced = Platform.OS === 'android' && (await isSilencedByDoNotDisturb().catch(() => false));
   return silenced ? { status: 'error', error: SILENCED } : { status: 'scheduled' };
 }
@@ -195,7 +198,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const [setupHydrated, setSetupHydrated] = useState(false);
   const [permissionsSetupComplete, setPermissionsSetupComplete] = useState(false);
   const [userName, setUserName] = useState('');
-  const [profilePhotoUri, setProfilePhotoUri] = useState<string | undefined>();
   const [commitments, setCommitments] = useState<Commitment[]>([]);
   const [wakePlans, setWakePlans] = useState<WakePlan[]>([]);
   const [wakeOccurrences, setWakeOccurrences] = useState<RepositoryWakeOccurrence[]>([]);
@@ -580,12 +582,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     return run;
   }
 
-  function registerPushToken() {
-    // No push provider, so there is no token to register. The permission and the alarm
-    // channels are still set up, because local notifications depend on them.
-    void ensureNotificationsReady().catch(() => undefined);
-  }
-
   async function armPlan(plan: WakePlan) {
     if (!nextRing(plan)) throw new Error(PAST_ALARM);
     try {
@@ -614,8 +610,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setHydrationError(null);
     applySession(next);
     setUserName(titleCase(next.displayName || name));
-    setProfilePhotoUri(next.profilePhotoUri);
-    registerPushToken();
   }
 
   async function isSnoozed(id: string) {
@@ -709,7 +703,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setupHydrated,
     permissionsSetupComplete,
     userName,
-    profilePhotoUri,
     commitments,
     wakePlans: protectedPlans,
     wakeOccurrences,
@@ -745,7 +738,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
         clearAccount();
       }
     }),
-    updateProfilePhoto: async (uri) => { setProfilePhotoUri(await repository.updateProfilePhoto(uri)); },
     toggleCommitment: async (id) => {
       const current = commitments.find((item) => item.id === id);
       if (!current) return;
@@ -793,12 +785,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       // A look at the conversation while this was on its way may already have brought it.
       if (message && loadedChat.current === id) setMessages((items) => (items.some((item) => item.id === message.id) ? items : [...items, message]));
     },
-    addVoiceMessage: async (id, artifact) => {
-      await changeChat(() => repository.sendVoiceNote(id, artifact));
-      if (openChat.current !== id) return;
-      if (isServerBacked(repository.mode)) await loadMessages(id).catch(() => undefined);
-      else setMessages((items) => [...items, { id: `local-voice-${Date.now()}`, body: `Voice note, 0:${String(artifact.durationSeconds).padStart(2, '0')}`, timestamp: 'Now', author: 'me', kind: 'voice' }]);
-    },
     syncWakeEvents,
     updateWakePlan: (id, input) => changeAlarm(() => changePlan(id, input)),
     saveWakePlan: (input) => changeAlarm(async () => {
@@ -841,7 +827,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     retryHydration: refreshAgain,
     // The functions above read refs, not captured state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [alarmsKnown, chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, messagesOf, missedWakes, missedWakesUnknown, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, protectedPlans]);
+  }), [alarmsKnown, chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, messagesOf, missedWakes, missedWakesUnknown, permissionsSetupComplete, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, protectedPlans]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

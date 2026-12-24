@@ -1,9 +1,9 @@
 import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { AppState, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { NightSky } from '@/components/night-sky';
+import { LOWEST_CREST, NightSky } from '@/components/night-sky';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { BackButton, Icon, Icons, SecondaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
@@ -38,6 +38,11 @@ export default function BedtimeRoute() {
   const { theme } = useZOZARTheme();
   const styles = useMemo(() => makeStyles(theme), [theme]);
   const { height } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  // Measured, so the hills always end above the first line of text, however short the phone.
+  const [centerTop, setCenterTop] = useState<number | null>(null);
+  const [moonBottom, setMoonBottom] = useState<number | null>(null);
+  const copyTop = centerTop === null || moonBottom === null ? null : insets.top + centerTop + moonBottom + Spacing.sm;
   const { wakePlans, deviceSchedule, alarmsKnown, isHydrating, hydrationError } = useZOZARStore();
 
   // The screen may be left open on the nightstand; keep "from now" honest by the minute.
@@ -97,13 +102,13 @@ export default function BedtimeRoute() {
 
   return (
     <View style={styles.root}>
-      <NightSky theme={theme} height={height} />
+      {copyTop === null ? null : <NightSky theme={theme} height={Math.min(height, copyTop / LOWEST_CREST)} />}
       <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
         <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
           <BackButton />
 
-          <View style={styles.center}>
-            <View style={styles.moon}>
+          <View style={styles.center} onLayout={({ nativeEvent }) => setCenterTop(nativeEvent.layout.y)}>
+            <View style={styles.moon} onLayout={({ nativeEvent }) => setMoonBottom(nativeEvent.layout.y + nativeEvent.layout.height)}>
               <Icon as={Icons.moon} size={44} color={theme.accent} />
             </View>
 
@@ -134,7 +139,7 @@ export default function BedtimeRoute() {
             {notArmed ? (
               <Text style={styles.warning}>
                 {deviceState?.status === 'error'
-                  ? "This phone couldn't set the alarm. Adjust wake-up to try again."
+                  ? "This alarm isn't ready on this phone. Adjust wake-up to see why."
                   : "This alarm isn't set on this phone yet."}
               </Text>
             ) : null}

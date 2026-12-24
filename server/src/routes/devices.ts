@@ -14,7 +14,7 @@ export const deviceRoutes = new Hono<AppEnv>();
  *
  * The token itself is stored, because delivery needs it, but uniqueness is enforced on a
  * SHA-256 hash: FCM tokens exceed Postgres's btree key limit, so indexing the raw value
- * would fail. Appwrite needed the same trick for the same reason.
+ * would fail.
  */
 deviceRoutes.post('/', async (c) => {
   const current = session(c);

@@ -1,9 +1,10 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isNull, sql } from 'drizzle-orm';
 import pg from 'pg';
 
 import { createApp } from '@/app';
 import { closeDatabase, getDatabase, schema } from '@/db/client';
+import { signInAttempts } from '@/routes/auth';
 import { hashRefreshToken, resetSigningKeyCache } from '@/auth/tokens';
 
 /**
@@ -45,6 +46,7 @@ suite('auth routes', () => {
   });
 
   beforeEach(async () => {
+    signInAttempts.reset();
     // Truncating users cascades to refresh tokens and everything else keyed off a user.
     await getDatabase().execute(sql`truncate table ${schema.users} cascade`);
   });
@@ -272,84 +274,57 @@ suite('auth routes', () => {
     });
   });
 
-  describe('claiming a migrated account', () => {
-    const claimToken = 'migration-issued-claim-token';
+  describe('limiting tries', () => {
+    const guess = (email = credentials.email, password = 'not-the-right-password') => post('/auth/sign-in', { email, password });
 
-    async function seedMigratedUser(expiresAt: Date) {
-      await getDatabase().insert(schema.users).values({
-        email: 'migrated@example.com',
-        passwordHash: null,
-        passwordResetRequired: true,
-        claimTokenHash: hashRefreshToken(claimToken),
-        claimTokenExpiresAt: expiresAt,
-        displayName: 'Migrated Person',
-        timezone: 'Asia/Kolkata',
-      });
-    }
-
-    const future = () => new Date(Date.now() + 7 * 86_400_000);
-
-    it('tells the client a migrated account needs a password instead of failing as bad credentials', async () => {
-      await seedMigratedUser(future());
-      const { status, body } = await post('/auth/sign-in', {
-        email: 'migrated@example.com',
-        password: 'anything-at-all-here',
-      });
-      expect(status).toBe(409);
-      expect(body?.error.code).toBe('password_reset_required');
+    it('refuses the eleventh try, even with the right password, and says how long to wait', async () => {
+      await post('/auth/sign-up', credentials);
+      for (let index = 0; index < 10; index += 1) expect((await guess()).status).toBe(401);
+      const refused = await guess(credentials.email, credentials.password);
+      expect(refused.status).toBe(429);
+      expect(refused.body?.error).toMatchObject({ code: 'rate_limited' });
+      expect(refused.body?.error.message).toMatch(/Wait 15 minutes/);
     });
 
-    it('sets a password when the claim token matches', async () => {
-      await seedMigratedUser(future());
-      const { status, body } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(200);
-      expect(body?.user.displayName).toBe('Migrated Person');
-
-      const signIn = await post('/auth/sign-in', {
-        email: 'migrated@example.com',
-        password: 'a-brand-new-long-password',
-      });
-      expect(signIn.status).toBe(200);
+    it('counts a burst sent all at once', async () => {
+      await post('/auth/sign-up', credentials);
+      const answers = await Promise.all(Array.from({ length: 15 }, () => guess()));
+      expect(answers.filter(({ status }) => status === 401)).toHaveLength(10);
+      expect(answers.filter(({ status }) => status === 429)).toHaveLength(5);
     });
 
-    it('refuses a wrong claim token, so knowing the email is not enough to take the account', async () => {
-      await seedMigratedUser(future());
-      const { status } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken: 'guessed-wrong',
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(401);
+    it('treats an address with no account the same way, however it is written', async () => {
+      for (let index = 0; index < 10; index += 1) expect((await guess(index % 2 ? 'Nobody@Example.com' : ' nobody@example.com ')).status).toBe(401);
+      expect((await guess('nobody@example.com')).status).toBe(429);
     });
 
-    it('refuses an expired claim token', async () => {
-      await seedMigratedUser(new Date(Date.now() - 1000));
-      const { status } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(401);
+    it('does not count tries the database never answered', async () => {
+      await post('/auth/sign-up', credentials);
+      const lookup = vi.spyOn(getDatabase(), 'select').mockImplementation(() => { throw new Error('database is down'); });
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      for (let index = 0; index < 12; index += 1) expect((await guess(credentials.email, credentials.password)).status).toBe(500);
+      lookup.mockRestore();
+      quiet.mockRestore();
+      expect((await guess(credentials.email, credentials.password)).status).toBe(200);
     });
 
-    it('cannot be replayed to overwrite a password already set', async () => {
-      await seedMigratedUser(future());
-      await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      const replay = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'attacker-chosen-password',
-      });
-      expect(replay.status).toBe(401);
+    it('starts again after a sign-in, and never holds up anyone else or a phone already signed in', async () => {
+      const { body } = await post('/auth/sign-up', credentials);
+      await post('/auth/sign-up', { ...credentials, email: 'other@example.com' });
+      for (let index = 0; index < 9; index += 1) await guess();
+      expect((await guess(credentials.email, credentials.password)).status).toBe(200);
+      for (let index = 0; index < 10; index += 1) expect((await guess()).status).toBe(401);
+      expect((await guess()).status).toBe(429);
+      expect((await guess('other@example.com', credentials.password)).status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: body?.refreshToken })).status).toBe(200);
     });
+  });
+
+  it('cannot sign in to an account that has no password', async () => {
+    await getDatabase().insert(schema.users).values({ email: 'empty@example.com', passwordHash: null, displayName: 'Empty', timezone: 'Asia/Kolkata' });
+    const { status, body } = await post('/auth/sign-in', { email: 'empty@example.com', password: 'anything-at-all-here' });
+    expect(status).toBe(401);
+    expect(body?.error.code).toBe('invalid_credentials');
   });
 
   describe('route guard', () => {

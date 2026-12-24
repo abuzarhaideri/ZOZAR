@@ -23,6 +23,19 @@ class ZoZarAlarmService : Service() {
   private var playingId: String? = null
 
   companion object {
+    private const val CHANNEL_PREFIX = "zo-zar-native-alarm-v1-"
+
+    /**
+     * Whether someone turned the alarm's own notification category off. ZO-ZAR's other
+     * notifications still work then, but a ringing alarm has nothing on the screen.
+     * Android lists a category only after its first ring, so a missing one is not off.
+     */
+    fun categoryOff(context: Context): Boolean {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+      val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      return manager.notificationChannels.any { it.id.startsWith(CHANNEL_PREFIX) && it.importance == NotificationManager.IMPORTANCE_NONE }
+    }
+
     private const val NOTIFICATION_ID = 7107
     private const val FALLBACK_SOUND = "bright_rise"
     private val VIBRATION = longArrayOf(0, 500, 250, 500, 250, 800)
@@ -65,7 +78,7 @@ class ZoZarAlarmService : Service() {
     // Android restarts a killed service with no intent, so fall back to whatever is ringing.
     val ring = intent?.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID)?.let { AlarmStore.ringing(this, it) }
       ?: AlarmStore.ringing(this).lastOrNull()
-    val channelId = "zo-zar-native-alarm-v1-${ring?.optString("soundKey", "default") ?: "default"}".replace("_", "-")
+    val channelId = "$CHANNEL_PREFIX${ring?.optString("soundKey", "default") ?: "default"}".replace("_", "-")
     createChannel(channelId)
     val builder = NotificationCompat.Builder(this, channelId)
       .setSmallIcon(AlarmScheduler.smallIcon(this))

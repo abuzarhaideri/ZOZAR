@@ -93,8 +93,12 @@ check('sign-up persists to Aiven (3 distinct accounts)', new Set([asha.token, ra
   if (asha.refreshToken) {
     const refreshed = await call('/auth/refresh', { method: 'POST', body: { refreshToken: asha.refreshToken } });
     check('refresh token rotates', refreshed.status === 200 && Boolean(refreshed.body?.accessToken), `status ${refreshed.status}`);
+    // Straight away, the same token works once more: the phone may have lost the first reply.
+    const retry = await call('/auth/refresh', { method: 'POST', body: { refreshToken: asha.refreshToken } });
+    check('a refresh whose reply was lost can be tried again', retry.status === 200, `status ${retry.status}`);
+    await call('/auth/sign-out', { method: 'POST', body: { refreshToken: retry.body?.refreshToken } });
     const replay = await call('/auth/refresh', { method: 'POST', body: { refreshToken: asha.refreshToken } });
-    check('replaying a rotated refresh token is refused', replay.status === 401, `status ${replay.status}`);
+    check('no refresh token works after signing out', replay.status === 401, `status ${replay.status}`);
   }
 }
 

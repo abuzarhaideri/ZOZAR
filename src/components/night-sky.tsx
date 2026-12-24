@@ -236,6 +236,9 @@ function Grain({ width, height, theme }: { width: number; height: number; theme:
   );
 }
 
+/** How far down the field the lowest crest reaches, as a share of its height. */
+export const LOWEST_CREST = Math.max(...LAYERS.map((layer) => layer.crest + layer.amplitude));
+
 /**
  * @param height How tall the field is. The waves scale to it, so a short header and a
  *   full-bleed panel both stay in proportion rather than cropping.

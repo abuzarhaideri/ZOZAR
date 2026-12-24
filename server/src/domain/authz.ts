@@ -1,11 +1,10 @@
 /**
  * Authorization rules, as pure functions.
  *
- * Appwrite enforced access per row, server-side, so the client could not read what it did
- * not own. Removing Appwrite removes that guarantee, and this module is what replaces it.
- * Every route resolves a decision here before touching data; no route writes its own
- * ownership check, because a check that exists in only one of fifteen handlers is the
- * shape most access-control bugs take.
+ * The database does not know who is asking, so nothing below this module stops one person
+ * from reading another's rows. Every route resolves a decision here before touching data;
+ * no route writes its own ownership check, because a check that exists in only one of
+ * fifteen handlers is the shape most access-control bugs take.
  *
  * Nothing here performs I/O. Callers load the row, ask for a decision, and act on it,
  * which makes the entire security boundary testable without a database.

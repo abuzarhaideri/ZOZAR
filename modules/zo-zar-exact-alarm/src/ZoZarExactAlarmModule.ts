@@ -1,7 +1,7 @@
 import { requireOptionalNativeModule } from 'expo-modules-core';
 
 export type ExactAlarmStatus = 'granted' | 'not-granted';
-export type FullScreenAlarmStatus = 'granted' | 'not-granted' | 'unknown';
+export type AccessStatus = 'granted' | 'not-granted' | 'unknown';
 
 export type NativeAlarmPayload = {
   alarmId: string;
@@ -32,7 +32,9 @@ export type NativeAlarmEvent = { eventId: string; type: 'snoozed' | 'completed';
 
 type ZoZarExactAlarmNativeModule = {
   getStatus: () => Promise<ExactAlarmStatus>;
-  getFullScreenAlarmStatus: () => Promise<FullScreenAlarmStatus>;
+  getFullScreenAlarmStatus: () => Promise<AccessStatus>;
+  getDoNotDisturbAccessStatus: () => Promise<AccessStatus>;
+  isAlarmCategoryOff: () => Promise<boolean>;
   isSilencedByDoNotDisturb: () => Promise<boolean>;
   scheduleAlarm: (payload: NativeAlarmPayload) => Promise<void>;
   cancelAlarm: (alarmId: string) => Promise<void>;
@@ -77,7 +79,12 @@ function requireModule() {
   return nativeModule;
 }
 
-export const getFullScreenAlarmStatus = () => requireModule().getFullScreenAlarmStatus();
+// These two are async so a missing module is a rejection the caller can handle, not a throw.
+export const getFullScreenAlarmStatus = async () => requireModule().getFullScreenAlarmStatus();
+/** Whether ZO-ZAR may show its alarm during Do Not Disturb. It says nothing about sound. */
+export const getDoNotDisturbAccessStatus = async () => requireModule().getDoNotDisturbAccessStatus();
+/** Whether the alarm's own category was turned off in Android's notification settings. */
+export const isAlarmCategoryOff = async () => requireModule().isAlarmCategoryOff();
 /** Whether Do Not Disturb would mute an alarm. Android lets no app override that. */
 export const isSilencedByDoNotDisturb = () => requireModule().isSilencedByDoNotDisturb();
 export const scheduleAlarm = (payload: NativeAlarmPayload) => requireModule().scheduleAlarm(payload);
@@ -95,4 +102,4 @@ export const openRingingAlarm = () => requireModule().openRingingAlarm();
 export const getPendingEvents = () => requireModule().getPendingEvents();
 export const acknowledgePendingEvent = (eventId: string) => requireModule().acknowledgePendingEvent(eventId);
 
-export default { getStatus, getFullScreenAlarmStatus, isSilencedByDoNotDisturb, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, cancelAllAlarms, restoreAlarms, getScheduledAlarms, getRingingAlarmIds, openRingingAlarm, getPendingEvents, acknowledgePendingEvent };
+export default { getStatus, getFullScreenAlarmStatus, getDoNotDisturbAccessStatus, isAlarmCategoryOff, isSilencedByDoNotDisturb, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, cancelAllAlarms, restoreAlarms, getScheduledAlarms, getRingingAlarmIds, openRingingAlarm, getPendingEvents, acknowledgePendingEvent };

@@ -12,6 +12,7 @@ import {
 } from '@/auth/tokens';
 import { getDatabase, schema } from '@/db/client';
 import { isUniqueViolation } from '@/db/errors';
+import { AttemptLimit } from '@/domain/attempts';
 import {
   apiError,
   badRequest,
@@ -99,45 +100,61 @@ authRoutes.post('/sign-up', async (c) => {
   return c.json(await issueSession(inserted), 201);
 });
 
-authRoutes.post('/sign-in', async (c) => {
-  const body = await parseBody(c, z.object({ email: emailSchema, password: z.string().min(1) }));
-  const database = getDatabase();
+/**
+ * Ten tries at one account in fifteen minutes.
+ *
+ * Counted by email alone and the same way for an address with no account, so the refusal
+ * says nothing about which addresses exist. It is not counted by network address: behind
+ * Catalyst's proxy that cannot be trusted, and getting it wrong would lock out everybody.
+ *
+ * Someone else's guesses can therefore make the owner wait before signing in on a new phone.
+ * Phones already signed in are not affected, and neither are the alarms on them.
+ */
+export const signInAttempts = new AttemptLimit(10, 15 * 60_000);
 
-  const [user] = await database
+async function findForSignIn(email: string) {
+  const [user] = await getDatabase()
     .select({
       id: schema.users.id,
       email: schema.users.email,
       displayName: schema.users.displayName,
       timezone: schema.users.timezone,
       passwordHash: schema.users.passwordHash,
-      passwordResetRequired: schema.users.passwordResetRequired,
     })
     .from(schema.users)
-    .where(eq(sql`lower(${schema.users.email})`, body.email))
+    .where(eq(sql`lower(${schema.users.email})`, email))
     .limit(1);
+  return user;
+}
 
-  if (!user) {
+authRoutes.post('/sign-in', async (c) => {
+  const body = await parseBody(c, z.object({ email: emailSchema, password: z.string().min(1) }));
+
+  const wait = signInAttempts.take(body.email);
+  if (wait > 0) {
+    const minutes = Math.ceil(wait / 60_000);
+    throw apiError(429, 'rate_limited', `Too many tries with this email. Wait ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}, then try again.`);
+  }
+
+  const user = await findForSignIn(body.email).catch((error: unknown) => {
+    // The database did not answer. That says nothing about the password, and counting it
+    // would keep someone out for a while after the trouble is over.
+    signInAttempts.giveBack(body.email);
+    throw error;
+  });
+
+  if (!user?.passwordHash) {
     // Spend comparable CPU so a missing account is not detectably faster than a wrong
     // password, which would otherwise let anyone enumerate registered emails.
     await wastePasswordWork();
     throw apiError(401, 'invalid_credentials', 'That email or password is incorrect.');
   }
 
-  // A migrated account has no hash yet. Say so explicitly: it is not a wrong password, and
-  // leaving the client to guess would strand the user. Knowing this does not grant access,
-  // because claiming the account still requires the single-use token.
-  if (!user.passwordHash) {
-    throw apiError(
-      409,
-      'password_reset_required',
-      'This account was migrated and needs a new password. Use the claim token you were sent.',
-    );
-  }
-
   if (!(await verifyPassword(body.password, user.passwordHash))) {
     throw apiError(401, 'invalid_credentials', 'That email or password is incorrect.');
   }
 
+  signInAttempts.clear(body.email);
   return c.json(
     await issueSession({
       id: user.id,
@@ -146,53 +163,6 @@ authRoutes.post('/sign-in', async (c) => {
       timezone: user.timezone,
     }),
   );
-});
-
-/**
- * Claims a migrated account by presenting the single-use token issued by the migration
- * script. Succeeds only while the account still has no password, so a replayed token
- * cannot overwrite a password the owner has since set.
- */
-authRoutes.post('/claim-account', async (c) => {
-  const body = await parseBody(
-    c,
-    z.object({ email: emailSchema, claimToken: z.string().min(1), password: passwordSchema }),
-  );
-  const database = getDatabase();
-  const claimHash = hashRefreshToken(body.claimToken);
-  const passwordHash = await hashPassword(body.password);
-
-  const [claimed] = await database
-    .update(schema.users)
-    .set({
-      passwordHash,
-      passwordResetRequired: false,
-      claimTokenHash: null,
-      claimTokenExpiresAt: null,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(sql`lower(${schema.users.email})`, body.email),
-        // Only an unclaimed account, and only with the matching unexpired token. All three
-        // conditions live in the UPDATE so the check and the write cannot interleave.
-        isNull(schema.users.passwordHash),
-        eq(schema.users.claimTokenHash, claimHash),
-        sql`${schema.users.claimTokenExpiresAt} > now()`,
-      ),
-    )
-    .returning({
-      id: schema.users.id,
-      email: schema.users.email,
-      displayName: schema.users.displayName,
-      timezone: schema.users.timezone,
-    });
-
-  if (!claimed) {
-    throw apiError(401, 'invalid_credentials', 'That claim token is not valid for this account.');
-  }
-
-  return c.json(await issueSession(claimed));
 });
 
 /**

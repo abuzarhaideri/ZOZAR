@@ -15,8 +15,8 @@ export const wakeOccurrenceRoutes = new Hono<AppEnv>();
 /**
  * Three active plans per account.
  *
- * This limit existed only in the client before, where it was advice rather than a rule:
- * anything holding an Appwrite session could have written a fourth. It belongs here.
+ * The app has the same limit, but there it is only advice: anything holding a session
+ * could write a fourth. The rule belongs here.
  */
 const MAX_WAKE_PLANS = 3;
 

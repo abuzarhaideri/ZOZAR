@@ -1,3 +1,4 @@
+import { router } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -17,6 +18,8 @@ import {
   useZOZARTheme,
 } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { useWhileVisible } from '@/hooks/use-while-visible';
+import { getWakePermissionStatus, isAllowed } from '@/services/permission-onboarding';
 
 /**
  * The days after tonight, in the Hearth direction.
@@ -69,6 +72,15 @@ export default function PlanRoute() {
     retryHydration,
     isHydrating,
   } = useZOZARStore();
+
+  // Reminders are set either way, so they work as soon as notifications are allowed.
+  /** When notifications were last seen to be off, or null while they are allowed. */
+  const [offSince, setOffSince] = useState<number | null>(null);
+  useWhileVisible(async () => {
+    const access = await getWakePermissionStatus().catch(() => null);
+    if (access) setOffSince(isAllowed(access.notifications) ? null : Date.now());
+  }, 30_000);
+  const remindersOff = offSince !== null && commitments.some((item) => !item.done && new Date(item.startsAt).getTime() > offSince);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -181,6 +193,21 @@ export default function PlanRoute() {
           <Text style={local.noticeTitle}>Your plan could not be refreshed</Text>
           <Text style={local.noticeDetail}>
             {hydrationError} {isHydrating ? 'Retrying…' : 'Tap to try again.'}
+          </Text>
+        </Touchable>
+      ) : null}
+
+      {remindersOff ? (
+        <Touchable
+          accessibilityRole="button"
+          accessibilityLabel="Reminders are off. Android does not allow ZO-ZAR to show notifications. Review permissions."
+          onPress={() => router.push('/permissions' as never)}
+          rippleColor={theme.errorSurface}
+          style={local.notice}
+        >
+          <Text style={local.noticeTitle}>Reminders are off</Text>
+          <Text style={local.noticeDetail}>
+            Android does not allow ZO-ZAR to show notifications, so nothing here will remind you. Tap to review permissions.
           </Text>
         </Touchable>
       ) : null}

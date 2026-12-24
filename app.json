@@ -16,15 +16,14 @@
       "allowBackup": false,
       "permissions": [
         "android.permission.POST_NOTIFICATIONS",
-        "android.permission.RECORD_AUDIO",
         "android.permission.SCHEDULE_EXACT_ALARM",
         "android.permission.ACCESS_NOTIFICATION_POLICY",
-        "android.permission.MODIFY_AUDIO_SETTINGS"
-        ,"android.permission.USE_FULL_SCREEN_INTENT"
-        ,"android.permission.FOREGROUND_SERVICE"
-        ,"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
-        ,"android.permission.RECEIVE_BOOT_COMPLETED"
-        ,"android.permission.VIBRATE"
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.USE_FULL_SCREEN_INTENT",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.VIBRATE"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#1C1C19",
@@ -56,21 +55,12 @@
         {
           "icon": "./assets/images/zo-zar-mark-monochrome.png",
           "color": "#E7BB72",
-          "defaultChannel": "zo-zar-wake-alarms-v3-zozar",
+          "defaultChannel": "zo-zar-commitments-v1",
           "sounds": [
             "./assets/audio/bright_rise.wav",
             "./assets/audio/steady_pulse.wav",
             "./assets/audio/summit_siren.wav"
           ]
-        }
-      ],
-      [
-        "expo-audio",
-        {
-          "microphonePermission": "Allow ZO-ZAR to record short voice messages.",
-          "recordAudioAndroid": true,
-          "enableBackgroundPlayback": false,
-          "enableBackgroundRecording": false
         }
       ],
       "expo-secure-store",
