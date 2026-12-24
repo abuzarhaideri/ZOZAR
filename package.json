@@ -58,6 +58,7 @@
     "lint": "expo lint",
     "typecheck": "tsc --noEmit",
     "build:android:preview": "npx eas-cli build --platform android --profile preview",
+    "test:alarms": "tsc src/lib/alarm-schedule.ts --ignoreConfig --outDir node_modules/.cache/zozar-tests --module commonjs --moduleResolution bundler --target es2022 --strict --skipLibCheck && node --test tests/*.test.mjs",
     "verify:contrast": "node ./scripts/verify-contrast.mjs",
     "e2e:live": "node ./scripts/e2e-live.mjs",
     "audit:appwrite": "node ./scripts/audit-appwrite.mjs"

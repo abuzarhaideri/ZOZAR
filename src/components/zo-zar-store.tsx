@@ -1,16 +1,29 @@
-import { createContext, useContext, useEffect, useMemo, useState, type PropsWithChildren } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren } from 'react';
 import { AppState, Platform } from 'react-native';
-import { acknowledgePendingEvent, getPendingEvents } from '../../modules/zo-zar-exact-alarm';
-
 import {
+  acknowledgePendingEvent,
+  cancelAllAlarms,
+  getPendingEvents,
+  getRingingAlarmIds,
+  getScheduledAlarms,
+  openRingingAlarm,
+  restoreAlarms,
+  type NativeAlarmEvent,
+} from '../../modules/zo-zar-exact-alarm';
+
+import { alarmChanges, nextRing } from '@/lib/alarm-schedule';
+import { ApiError, onSessionRejected } from '@/lib/api-client';
+import { minutesOf } from '@/lib/time';
+import {
+  cancelAllCommitmentReminders,
   cancelCommitmentReminder,
   cancelWakeNotification,
-  completeWakeAlarm,
   getScheduledWakePlanIds,
   scheduleCommitmentReminder,
   scheduleWakeNotifications,
-  scheduleWakeSoundTest,
 } from '@/services/notification-service';
+import { clearOfflineData, readOfflineData, saveOfflineData, type OfflineData } from '@/services/offline-cache';
+import { getWakePermissionStatus } from '@/services/permission-onboarding';
 import { ensureNotificationsReady } from '@/services/push-token-service';
 import { hasCompletedPermissionSetup, markPermissionSetupComplete } from '@/services/setup-state';
 import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
@@ -40,8 +53,6 @@ export type ChatMessage = RepositoryChatMessage;
 export type DeviceScheduleStatus = 'scheduled' | 'not-scheduled' | 'error';
 export type DeviceScheduleState = { status: DeviceScheduleStatus; error?: string };
 
-type WakeChallenge = { plan: WakePlan; occurrence: RepositoryWakeOccurrence };
-
 type AppStore = {
   repository: ZOZARRepository;
   integrationMode: ZOZARRepository['mode'];
@@ -60,8 +71,6 @@ type AppStore = {
   chatRetention: ChatRetention;
   hydrationError: string | null;
   isHydrating: boolean;
-  permissionsReady: boolean;
-  setPermissionsReady: (ready: boolean) => void;
   completePermissionSetup: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (name: string, email: string, password: string) => Promise<RepositoryAuthResult>;
@@ -79,16 +88,13 @@ type AppStore = {
   setChatRetention: (threadOrMemberId: string, retention: ChatRetention) => Promise<void>;
   addMessage: (threadOrMemberId: string, body: string) => Promise<void>;
   addVoiceMessage: (threadOrMemberId: string, artifact: VoiceNoteArtifact) => Promise<void>;
-  confirmWake: (occurrenceId: string) => Promise<void>;
-  getWakeChallenge: (occurrenceId: string) => Promise<WakeChallenge | null>;
-  createWakePlan: (input: RepositoryWakePlanInput) => Promise<WakePlan>;
+  /** Sends what happened on the ringing screen. False while some of it is still waiting. */
+  syncWakeEvents: () => Promise<boolean>;
   updateWakePlan: (id: string, input: Partial<RepositoryWakePlanInput>) => Promise<WakePlan>;
   saveWakePlan: (input: RepositoryWakePlanInput) => Promise<WakePlan>;
   toggleWakePlan: (id: string) => Promise<void>;
   deleteWakePlan: (id: string) => Promise<void>;
-  testWakeAlarm: (id: string) => Promise<void>;
   refreshDeviceSchedule: () => Promise<void>;
-  setDifficulty: (id: string, difficulty: Difficulty) => Promise<void>;
   retryHydration: () => Promise<void>;
 };
 
@@ -100,52 +106,36 @@ function titleCase(value: string) {
   return value.trim().split(/\s+/).filter(Boolean).map((part) => part.charAt(0).toLocaleUpperCase() + part.slice(1).toLocaleLowerCase()).join(' ');
 }
 
-function parseClock(value: string) {
-  const match = value.match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
-  if (!match) return { hour: 7, minute: 0 };
-  let hour = Number(match[1]);
-  const minute = Number(match[2]);
-  if (match[3]?.toUpperCase() === 'PM' && hour !== 12) hour += 12;
-  if (match[3]?.toUpperCase() === 'AM' && hour === 12) hour = 0;
-  return { hour, minute };
+function wakeNotificationInput(plan: WakePlan) {
+  const minutes = minutesOf(plan.time);
+  const hour = Math.floor(minutes / 60);
+  const minute = minutes % 60;
+  const recurrence =
+    plan.scheduleType === 'once'
+      ? { type: 'once' as const }
+      : plan.scheduleType === 'daily'
+        ? { type: 'daily' as const, hour, minute }
+        : { type: 'weekly' as const, weekdays: plan.weekdays, hour, minute };
+  return {
+    id: plan.id,
+    wakeId: plan.id,
+    difficulty: plan.difficulty,
+    soundKey: plan.soundKey,
+    fireAt: nextRing(plan) ?? undefined,
+    recurrence,
+    title: 'Wake up, ZO-ZAR',
+    body: 'Complete your wake task to confirm you are awake.',
+  };
 }
 
-function nextLocalDate(plan: WakePlan) {
-  const { hour, minute } = parseClock(plan.time);
-  const now = new Date();
-  const candidate = new Date(now);
-  candidate.setSeconds(0, 0);
-  if (plan.scheduleType === 'once') {
-    if (!plan.scheduledDate) throw new Error('Choose a date for this one-time alarm.');
-    const [year, month, day] = plan.scheduledDate.split('-').map(Number);
-    candidate.setFullYear(year, month - 1, day);
-    candidate.setHours(hour, minute, 0, 0);
-    if (candidate.getTime() <= now.getTime()) throw new Error('Choose a future date and time for this one-time alarm.');
-    return candidate;
-  }
-  candidate.setHours(hour, minute, 0, 0);
-  if (plan.scheduleType === 'daily') {
-    if (candidate.getTime() <= now.getTime()) candidate.setDate(candidate.getDate() + 1);
-    return candidate;
-  }
-  const selected = new Set(plan.weekdays);
-  for (let offset = 0; offset <= 7; offset += 1) {
-    const next = new Date(candidate);
-    next.setDate(candidate.getDate() + offset);
-    if (selected.has(next.getDay()) && next.getTime() > now.getTime()) return next;
-  }
-  throw new Error('Choose at least one weekday for this alarm.');
-}
+const PAST_ALARM = 'The date of this alarm has passed. Choose a new date.';
 
-function notificationInput(plan: WakePlan) {
-  const { hour, minute } = parseClock(plan.time);
-  if (plan.scheduleType === 'once') {
-    return { id: plan.id, wakeId: plan.id, occurrenceId: plan.occurrenceId, difficulty: plan.difficulty, soundKey: plan.soundKey, fireAt: nextLocalDate(plan), recurrence: { type: 'once' as const }, title: 'Wake up, ZO-ZAR', body: 'Complete your wake task to confirm you are awake.' };
-  }
-  if (plan.scheduleType === 'daily') {
-    return { id: plan.id, wakeId: plan.id, occurrenceId: plan.occurrenceId, difficulty: plan.difficulty, soundKey: plan.soundKey, recurrence: { type: 'daily' as const, hour, minute }, title: 'Wake up, ZO-ZAR', body: 'Complete your wake task to confirm you are awake.' };
-  }
-  return { id: plan.id, wakeId: plan.id, occurrenceId: plan.occurrenceId, difficulty: plan.difficulty, soundKey: plan.soundKey, recurrence: { type: 'weekly' as const, weekdays: plan.weekdays, hour, minute }, title: 'Wake up, ZO-ZAR', body: 'Complete your wake task to confirm you are awake.' };
+/** Waits for work that is worth a moment but must not hold someone up. */
+function atMost(milliseconds: number, work: Promise<unknown>): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, milliseconds);
+    void work.catch(() => undefined).then(() => { clearTimeout(timer); resolve(); });
+  });
 }
 
 function mergeWakeData(plans: WakePlan[], occurrences: RepositoryWakeOccurrence[]) {
@@ -161,7 +151,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const [sessionHydrated, setSessionHydrated] = useState(false);
   const [setupHydrated, setSetupHydrated] = useState(false);
   const [permissionsSetupComplete, setPermissionsSetupComplete] = useState(false);
-  const [userName, setUserName] = useState('Abuzar');
+  const [userName, setUserName] = useState('');
   const [profilePhotoUri, setProfilePhotoUri] = useState<string | undefined>();
   const [commitments, setCommitments] = useState<Commitment[]>([]);
   const [wakePlans, setWakePlans] = useState<WakePlan[]>([]);
@@ -172,45 +162,247 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const [chatRetention, setChatRetentionState] = useState<ChatRetention>('30d');
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [isHydrating, setIsHydrating] = useState(false);
-  const [permissionsReady, setPermissionsReady] = useState(false);
 
-  async function loadWakePlans() {
-    const [plans, occurrences] = await Promise.all([repository.listWakePlans(), repository.listWakeOccurrences()]);
-    setWakeOccurrences(occurrences);
-    const merged = mergeWakeData(plans, occurrences);
-    setWakePlans(merged);
-    return merged;
+  /**
+   * The latest values, readable from work that outlives the render that started it. State
+   * captured by a queued change would be the state from before the change ahead of it.
+   */
+  const sessionRef = useRef<RepositorySession | null>(null);
+  const plansRef = useRef<WakePlan[]>([]);
+  const loadedFor = useRef<string | null>(null);
+  const remindersSet = useRef(new Map<string, string>());
+  const alarmQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const alarmChangesMade = useRef(0);
+  const refreshing = useRef<Promise<void> | null>(null);
+  const syncing = useRef<Promise<boolean> | null>(null);
+
+  function applySession(next: RepositorySession | null) {
+    sessionRef.current = next;
+    setSession(next);
   }
 
-  async function hydrate() {
-    setIsHydrating(true);
-    setHydrationError(null);
+  function applyPlans(next: WakePlan[]) {
+    plansRef.current = next;
+    setWakePlans(next);
+  }
+
+  function applyData(next: OfflineData) {
+    setCommitments(next.commitments);
+    setWakeOccurrences(next.wakeOccurrences);
+    setMembers(next.members);
+    applyPlans(mergeWakeData(next.wakePlans, next.wakeOccurrences));
+  }
+
+  function clearAccount() {
+    loadedFor.current = null;
+    remindersSet.current.clear();
+    applySession(null);
+    applyPlans([]);
     setCommitments([]);
-    setWakePlans([]);
     setWakeOccurrences([]);
+    setDeviceSchedule({});
     setMembers([]);
     setMessages([]);
+    setHydrationError(null);
+    setIsHydrating(false);
+    // Work still running belongs to this account; the next one must not wait on it.
+    refreshing.current = null;
+    syncing.current = null;
+  }
+
+  /**
+   * Runs one alarm change at a time.
+   *
+   * Each is several steps, server then phone. Two running together, such as a quick double
+   * tap on a switch, could finish in either order and leave the phone ringing for an alarm
+   * the app shows as off. Never call this from inside itself: it would wait for itself.
+   */
+  function oneAtATime<T>(change: () => Promise<T>): Promise<T> {
+    const result = alarmQueue.current.then(change);
+    alarmQueue.current = result.catch(() => undefined);
+    return result;
+  }
+
+  function changeAlarm<T>(change: () => Promise<T>): Promise<T> {
+    return oneAtATime(async () => {
+      try {
+        return await change();
+      } finally {
+        alarmChangesMade.current += 1;
+      }
+    });
+  }
+
+  async function fetchWakePlans() {
+    const [plans, occurrences] = await Promise.all([repository.listWakePlans(), repository.listWakeOccurrences()]);
+    return { plans, occurrences };
+  }
+
+  /** Reloads the plans after a change that the server has already accepted. If the reload
+   * fails, the plan the server returned is used: the change is real either way. */
+  async function plansAfter(changed: WakePlan): Promise<WakePlan> {
     try {
-      const [nextCommitments, nextPlans, nextMembers, nextOccurrences] = await Promise.all([
-        repository.listCommitments(),
-        repository.listWakePlans(),
-        repository.listCircleMembers(),
-        repository.listWakeOccurrences(),
-      ]);
-      await Promise.all(nextCommitments
-        .filter((item) => !item.done && new Date(item.startsAt).getTime() > Date.now())
-        .map((item) => scheduleCommitmentReminder(item.id, new Date(item.startsAt), item.title).catch(() => undefined)));
-      setCommitments(nextCommitments);
-      setWakeOccurrences(nextOccurrences);
-      setWakePlans(mergeWakeData(nextPlans, nextOccurrences));
-      setMembers(nextMembers);
-      setMessages([]);
-    } catch (caught) {
-      setHydrationError(errorMessage(caught));
-      throw caught;
-    } finally {
-      setIsHydrating(false);
+      const { plans, occurrences } = await fetchWakePlans();
+      setWakeOccurrences(occurrences);
+      applyPlans(mergeWakeData(plans, occurrences));
+    } catch {
+      const known = plansRef.current.some((plan) => plan.id === changed.id);
+      applyPlans(known ? plansRef.current.map((plan) => (plan.id === changed.id ? changed : plan)) : [changed, ...plansRef.current]);
     }
+    return plansRef.current.find((plan) => plan.id === changed.id) ?? changed;
+  }
+
+  function setReminders(items: Commitment[]) {
+    for (const item of items) {
+      const wanted = `${item.startsAt}|${item.title}`;
+      if (item.done || new Date(item.startsAt).getTime() <= Date.now() || remindersSet.current.get(item.id) === wanted) continue;
+      remindersSet.current.set(item.id, wanted);
+      void scheduleCommitmentReminder(item.id, new Date(item.startsAt), item.title).catch(() => remindersSet.current.delete(item.id));
+    }
+  }
+
+  /**
+   * Makes the phone's alarms match the saved plans.
+   *
+   * Android forgets alarms on a force-stop, a plan may have been changed on another phone,
+   * and an earlier attempt may have failed. Alarms are only removed when `fresh` says the
+   * plans just came from the server: an old copy is reason enough to set an alarm, never
+   * to take one away.
+   */
+  async function matchAlarms(fresh: boolean) {
+    if (Platform.OS !== 'android' || !sessionRef.current) return;
+    // First, always: an alarm Android dropped minutes ago may still be due to ring late, and
+    // setting its next day over it would lose this morning's.
+    await restoreAlarms();
+    const plans = plansRef.current.filter((plan) => !plan.isEmpty);
+    const [alarms, ringing] = await Promise.all([getScheduledAlarms(), getRingingAlarmIds()]);
+    const changes = alarmChanges(plans, alarms, ringing);
+
+    if (fresh) for (const id of changes.cancel) await cancelWakeNotification(id).catch(() => undefined);
+
+    const next: Record<string, DeviceScheduleState> = {};
+    for (const plan of plans) next[plan.id] = { status: 'not-scheduled' };
+    for (const id of changes.ready) next[id] = { status: 'scheduled' };
+    for (const id of changes.past) next[id] = { status: 'error', error: PAST_ALARM };
+    for (const id of changes.arm) {
+      const plan = plans.find((item) => item.id === id)!;
+      next[id] = await scheduleWakeNotifications(wakeNotificationInput(plan))
+        .then((): DeviceScheduleState => ({ status: 'scheduled' }))
+        .catch((caught): DeviceScheduleState => ({ status: 'error', error: errorMessage(caught) }));
+    }
+    setDeviceSchedule(next);
+  }
+
+  /** Alarms follow the phone's clock. After a flight the server has to follow it too, or it
+   * would expect the wake-up at the old zone's 7:00 and report it missed. */
+  async function matchTimezone() {
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!timezone) return;
+    const moved = plansRef.current.filter((plan) => !plan.isEmpty && plan.timezone !== timezone);
+    if (!moved.length) return;
+    let changed: WakePlan | null = null;
+    for (const plan of moved) changed = await repository.updateWakePlan(plan.id, { timezone }).catch(() => changed);
+    if (changed) await plansAfter(changed);
+  }
+
+  /** A one-time alarm answered on the ringing screen is finished, whether or not the
+   * server has heard yet. */
+  function settleAnsweredAlarms(events: NativeAlarmEvent[]) {
+    const answered = new Set(events.filter((event) => event.type === 'completed').map((event) => event.alarmId));
+    const spent = (plan: WakePlan) => plan.status === 'Active' && plan.scheduleType === 'once' && answered.has(plan.id) && !nextRing(plan);
+    if (plansRef.current.some(spent)) {
+      applyPlans(plansRef.current.map((plan) => (spent(plan) ? { ...plan, status: 'Paused', occurrenceId: null, occurrenceScheduledFor: null } : plan)));
+    }
+  }
+
+  async function sendWakeEvents(): Promise<boolean> {
+    if (Platform.OS !== 'android') return true;
+    const events = await getPendingEvents().catch(() => []);
+    settleAnsweredAlarms(events);
+    if (!sessionRef.current) return events.length === 0;
+    let allSent = true;
+    for (const event of events) {
+      const at = new Date(event.createdAtMillis);
+      const due = new Date(event.ringScheduledForMillis ?? event.createdAtMillis);
+      try {
+        if (event.type === 'snoozed') await repository.snoozeRing(event.alarmId, due, at);
+        else await repository.confirmRing(event.alarmId, due, at);
+      } catch (caught) {
+        // Kept and sent again later, unless the server understood it and will never take
+        // it: the alarm was deleted, or the event is too old to matter.
+        const refused = caught instanceof ApiError && [400, 404, 409].includes(caught.status);
+        if (!refused) {
+          allSent = false;
+          if (caught instanceof ApiError && caught.code === 'network') break;
+          continue;
+        }
+      }
+      await acknowledgePendingEvent(event.eventId).catch(() => undefined);
+    }
+    return allSent;
+  }
+
+  /** One sender at a time, so an event is not reported twice. */
+  function syncWakeEvents(): Promise<boolean> {
+    if (syncing.current) return syncing.current;
+    const run: Promise<boolean> = sendWakeEvents().finally(() => { if (syncing.current === run) syncing.current = null; });
+    syncing.current = run;
+    return run;
+  }
+
+  async function loadEverything() {
+    const current = sessionRef.current;
+    if (!current) return;
+    const signedInStill = () => sessionRef.current === current;
+    setIsHydrating(true);
+    try {
+      if (loadedFor.current !== current.userId && isServerBacked(repository.mode)) {
+        const saved = await readOfflineData(current.userId);
+        if (!signedInStill()) return;
+        if (saved) {
+          applyData(saved);
+          loadedFor.current = current.userId;
+        }
+      }
+      // The phone first, from what it already knows. The network can take its time.
+      if (Platform.OS === 'android') settleAnsweredAlarms(await getPendingEvents().catch(() => []));
+      await oneAtATime(() => matchAlarms(false)).catch(() => undefined);
+
+      await syncWakeEvents();
+      const changesBefore = alarmChangesMade.current;
+      const [nextCommitments, nextMembers, wake] = await Promise.all([
+        repository.listCommitments(),
+        repository.listCircleMembers(),
+        fetchWakePlans(),
+      ]);
+      if (!signedInStill()) return;
+      setCommitments(nextCommitments);
+      setMembers(nextMembers);
+      setReminders(nextCommitments);
+      await oneAtATime(async () => {
+        // An alarm was changed while these lists were on their way, so they may show it
+        // as it was before.
+        const { plans, occurrences } = alarmChangesMade.current === changesBefore ? wake : await fetchWakePlans();
+        if (!signedInStill()) return;
+        setWakeOccurrences(occurrences);
+        applyPlans(mergeWakeData(plans, occurrences));
+        loadedFor.current = current.userId;
+        await matchTimezone();
+        await matchAlarms(true).catch(() => undefined);
+      });
+      if (signedInStill()) setHydrationError(null);
+    } catch (caught) {
+      if (signedInStill()) setHydrationError(errorMessage(caught));
+    } finally {
+      if (signedInStill()) setIsHydrating(false);
+    }
+  }
+
+  function refresh(): Promise<void> {
+    if (refreshing.current) return refreshing.current;
+    const run: Promise<void> = loadEverything().finally(() => { if (refreshing.current === run) refreshing.current = null; });
+    refreshing.current = run;
+    return run;
   }
 
   function registerPushToken() {
@@ -219,36 +411,73 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     void ensureNotificationsReady().catch(() => undefined);
   }
 
-  async function schedulePlan(plan: WakePlan) {
+  async function armPlan(plan: WakePlan) {
+    if (!nextRing(plan)) throw new Error(PAST_ALARM);
     try {
-      await scheduleWakeNotifications(notificationInput(plan));
+      await scheduleWakeNotifications(wakeNotificationInput(plan));
       setDeviceSchedule((current) => ({ ...current, [plan.id]: { status: 'scheduled' } }));
     } catch (caught) {
       const message = errorMessage(caught);
       setDeviceSchedule((current) => ({ ...current, [plan.id]: { status: 'error', error: message } }));
-      throw new Error(`The alarm was saved, but it is not scheduled on this device: ${message}`);
+      throw new Error(`The alarm was saved, but it will not ring on this phone yet: ${message}`);
     }
   }
 
-  useEffect(() => { if (session) void hydrate().catch(() => undefined); }, [session]);
+  async function disarmPlan(id: string) {
+    await cancelWakeNotification(id);
+    setDeviceSchedule((current) => ({ ...current, [id]: { status: 'not-scheduled' } }));
+  }
+
+  /** Asks Android now. What was true when a screen last looked may have been switched off since. */
+  async function requireWakePermissions(action: string) {
+    const status = await getWakePermissionStatus();
+    if (!status.readyForWake) throw new Error(`Review Android wake permissions before ${action}.`);
+  }
+
+  function beginSession(next: RepositorySession, name: string) {
+    setHydrationError(null);
+    applySession(next);
+    setUserName(titleCase(next.displayName || name));
+    setProfilePhotoUri(next.profilePhotoUri);
+    registerPushToken();
+  }
+
+  /** The server first: if it refuses, nothing on the phone has changed. */
+  async function changePlan(id: string, input: Partial<RepositoryWakePlanInput>): Promise<WakePlan> {
+    const current = plansRef.current.find((plan) => plan.id === id);
+    const active = Boolean(current?.status === 'Active' && input.active !== false);
+    if (active) await requireWakePermissions('changing an alarm that is on');
+    const updated = await plansAfter(await repository.updateWakePlan(id, { ...input, active }));
+    if (active) await armPlan(updated); else await disarmPlan(id);
+    return updated;
+  }
+
+  useEffect(() => { if (session) void refresh(); }, [session]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (!session || Platform.OS !== 'android') return undefined;
-    const synchronize = async () => {
-      const events = await getPendingEvents().catch(() => []);
-      for (const event of events) {
-        try {
-          if (event.type === 'snoozed') await repository.recordWakeSnooze(event.occurrenceId);
-          else if (event.type === 'completed') await repository.confirmWake(event.occurrenceId);
-          await acknowledgePendingEvent(event.eventId);
-        } catch {
-          // Keep the event queued. It will retry when connectivity returns.
-        }
+    // Every time the app comes to the front, signed in or not: put back any alarm Android
+    // has forgotten, and return to one that is still ringing.
+    const check = async () => {
+      if (Platform.OS === 'android') {
+        await restoreAlarms().catch(() => undefined);
+        await openRingingAlarm().catch(() => false);
       }
+      if (sessionRef.current) await refresh();
     };
-    void synchronize();
-    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void synchronize(); });
+    void check();
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void check(); });
     return () => subscription.remove();
-  }, [repository, session]);
+    // Everything it reads is a ref, so one subscription serves for the life of the app.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    // The session ended, but the person still has to get up: the alarms stay set.
+    return onSessionRejected(clearAccount);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!session || loadedFor.current !== session.userId || !isServerBacked(repository.mode)) return;
+    saveOfflineData(session.userId, { commitments, wakePlans, wakeOccurrences, members });
+  }, [commitments, members, repository, session, wakeOccurrences, wakePlans]);
   useEffect(() => {
     // The local fallback keeps its session on the device for 60 days of inactivity.
     // Coming back to the foreground both counts as activity and re-checks that window,
@@ -258,8 +487,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
       void repository.restoreSession().then((next) => {
-        if (next) return;
-        setSession(null); setCommitments([]); setWakePlans([]); setWakeOccurrences([]); setDeviceSchedule({}); setMembers([]); setMessages([]); setHydrationError(null);
+        if (!next) clearAccount();
       }).catch(() => undefined);
     });
     return () => subscription.remove();
@@ -272,15 +500,11 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   useEffect(() => {
     repository.restoreSession()
       .then((next) => {
-        if (next) {
-          setSession(next);
-          setUserName(titleCase(next.displayName || next.email?.split('@')[0] || 'Abuzar'));
-          setProfilePhotoUri(next.profilePhotoUri);
-          registerPushToken();
-        }
+        if (next) beginSession(next, next.email?.split('@')[0] ?? '');
       })
       .catch((caught) => setHydrationError(errorMessage(caught)))
       .finally(() => setSessionHydrated(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repository]);
 
   const value = useMemo<AppStore>(() => ({
@@ -301,25 +525,38 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     chatRetention,
     hydrationError,
     isHydrating,
-    permissionsReady,
-    setPermissionsReady,
     completePermissionSetup: async () => {
       await markPermissionSetupComplete();
       setPermissionsSetupComplete(true);
-      setPermissionsReady(true);
     },
-    signIn: async (email, password) => { const next = await repository.signIn(email, password); setHydrationError(null); setSession(next); setUserName(titleCase(next.displayName || email.trim().split('@')[0] || 'Abuzar')); setProfilePhotoUri(next.profilePhotoUri); registerPushToken(); },
-    signUp: async (name, email, password) => { const result = await repository.signUp(name, email, password); if (result.session) { setHydrationError(null); setSession(result.session); setUserName(titleCase(result.session.displayName || name.trim() || email.trim().split('@')[0] || 'Abuzar')); setProfilePhotoUri(result.session.profilePhotoUri); registerPushToken(); } return result; },
-    signOut: async () => { await repository.signOut(); setSession(null); setCommitments([]); setWakePlans([]); setWakeOccurrences([]); setDeviceSchedule({}); setMembers([]); setMessages([]); setHydrationError(null); },
+    signIn: async (email, password) => beginSession(await repository.signIn(email, password), email.trim().split('@')[0] ?? ''),
+    signUp: async (name, email, password) => {
+      const result = await repository.signUp(name, email, password);
+      if (result.session) beginSession(result.session, name.trim() || (email.trim().split('@')[0] ?? ''));
+      return result;
+    },
+    signOut: () => changeAlarm(async () => {
+      // This morning's "I'm awake" may not have been sent yet, and cannot be once signed out.
+      await atMost(5_000, syncWakeEvents());
+      try {
+        await repository.signOut();
+      } finally {
+        if (Platform.OS === 'android') await cancelAllAlarms().catch(() => undefined);
+        await cancelAllCommitmentReminders().catch(() => undefined);
+        clearOfflineData();
+        clearAccount();
+      }
+    }),
     updateProfilePhoto: async (uri) => { setProfilePhotoUri(await repository.updateProfilePhoto(uri)); },
     toggleCommitment: async (id) => {
       const current = commitments.find((item) => item.id === id);
       if (!current) return;
       const next = !current.done;
       await repository.setCommitmentComplete(id, next);
-      if (next) await cancelCommitmentReminder(id);
-      else if (new Date(current.startsAt).getTime() > Date.now()) await scheduleCommitmentReminder(id, new Date(current.startsAt), current.title);
       setCommitments((items) => items.map((item) => item.id === id ? { ...item, done: next } : item));
+      remindersSet.current.delete(id);
+      if (next) await cancelCommitmentReminder(id);
+      else setReminders([{ ...current, done: false }]);
     },
     addCommitment: async (title, time, startsAt) => {
       const item = await repository.createCommitment(title, startsAt?.toISOString() ?? time);
@@ -331,15 +568,15 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       }
     },
     updateCommitment: async (id, title, startsAt) => {
-      await cancelCommitmentReminder(id);
       const item = await repository.updateCommitment(id, title, startsAt.toISOString());
       setCommitments((items) => items.map((current) => current.id === id ? item : current).sort((a, b) => new Date(a.startsAt).getTime() - new Date(b.startsAt).getTime()));
-      if (!item.done) await scheduleCommitmentReminder(item.id, new Date(item.startsAt), item.title);
+      setReminders([item]);
     },
     deleteCommitment: async (id) => {
-      await cancelCommitmentReminder(id);
       await repository.deleteCommitment(id);
       setCommitments((items) => items.filter((item) => item.id !== id));
+      remindersSet.current.delete(id);
+      await cancelCommitmentReminder(id);
     },
     addMember: async (email) => { await repository.inviteCircleMember(email); setMembers(await repository.listCircleMembers()); },
     respondToInvitation: async (id, accept) => { await repository.respondToCircleInvitation(id, accept); setMembers(await repository.listCircleMembers()); },
@@ -349,90 +586,48 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setChatRetention: async (threadOrMemberId, retention) => { await repository.setChatRetention(threadOrMemberId, retention); setChatRetentionState(retention); setMessages(await repository.listMessages(threadOrMemberId)); },
     addMessage: async (threadOrMemberId, body) => { const message = await repository.sendMessage(threadOrMemberId, body); if (message) setMessages((items) => [...items, message]); },
     addVoiceMessage: async (threadOrMemberId, artifact) => { await repository.sendVoiceNote(threadOrMemberId, artifact); if (isServerBacked(repository.mode)) setMessages(await repository.listMessages(threadOrMemberId)); else setMessages((items) => [...items, { id: `local-voice-${Date.now()}`, body: `Voice note, 0:${String(artifact.durationSeconds).padStart(2, '0')}`, timestamp: 'Now', author: 'me', kind: 'voice' }]); },
-    confirmWake: async (occurrenceId) => {
-      const occurrence = wakeOccurrences.find((item) => item.id === occurrenceId) ?? await repository.getWakeOccurrence(occurrenceId);
-      await repository.confirmWake(occurrenceId);
-      if (occurrence) await completeWakeAlarm(occurrence.wakePlanId);
-      setWakeOccurrences((items) => items.map((item) => item.id === occurrenceId ? { ...item, status: 'confirmed' } : item));
-      setWakePlans((plans) => plans.map((plan) => plan.occurrenceId === occurrenceId ? { ...plan, occurrenceId: null, occurrenceScheduledFor: null } : plan));
-    },
-    getWakeChallenge: async (occurrenceId) => {
-      const occurrence = wakeOccurrences.find((item) => item.id === occurrenceId) ?? await repository.getWakeOccurrence(occurrenceId);
-      if (!occurrence) return null;
-      let plan = wakePlans.find((item) => item.id === occurrence.wakePlanId);
-      if (!plan) {
-        const plans = await repository.listWakePlans();
-        plan = plans.find((item) => item.id === occurrence.wakePlanId);
-        if (plan) setWakePlans((current) => current.some((item) => item.id === plan?.id) ? current : [...current, plan as WakePlan]);
-      }
-      return plan ? { plan, occurrence } : null;
-    },
-    createWakePlan: async (input) => {
-      const next = await repository.createWakePlan({ ...input, active: false });
-      await loadWakePlans();
-      setDeviceSchedule((current) => ({ ...current, [next.id]: { status: 'not-scheduled' } }));
-      return next;
-    },
-    updateWakePlan: async (id, input) => {
-      const current = wakePlans.find((plan) => plan.id === id);
-      const active = Boolean(current?.status === 'Active' && input.active !== false);
-      if (active) await cancelWakeNotification(id);
-      const next = await repository.updateWakePlan(id, { ...input, active });
-      const merged = await loadWakePlans();
-      const updated = merged.find((plan) => plan.id === id) ?? next;
-      if (active) await schedulePlan(updated); else setDeviceSchedule((state) => ({ ...state, [id]: { status: 'not-scheduled' } }));
-      return updated;
-    },
-    saveWakePlan: async (input) => {
-      const current = input.id ? wakePlans.find((plan) => plan.id === input.id) : undefined;
-      const active = Boolean(current?.status === 'Active' && input.active !== false);
-      if (active && current) await cancelWakeNotification(current.id);
-      if (!input.id && input.active) throw new Error('New alarms start paused. Activate it after saving and reviewing permissions.');
-      if (active && !permissionsReady) throw new Error('Review Android wake permissions before saving changes to an active alarm.');
-      const next = await repository.saveWakePlan({ ...input, active: input.id ? active : false });
-      const merged = await loadWakePlans();
-      const updated = merged.find((plan) => plan.id === next.id) ?? next;
-      if (active) await schedulePlan(updated); else setDeviceSchedule((state) => ({ ...state, [updated.id]: { status: 'not-scheduled' } }));
-      return updated;
-    },
-    toggleWakePlan: async (id) => {
-      const current = wakePlans.find((plan) => plan.id === id);
-      if (!current) throw new Error('Wake plan was not found.');
+    syncWakeEvents,
+    updateWakePlan: (id, input) => changeAlarm(() => changePlan(id, input)),
+    saveWakePlan: (input) => changeAlarm(async () => {
+      if (input.id) return changePlan(input.id, input);
+      if (input.active) throw new Error('New alarms start paused. Turn it on after saving.');
+      const created = await plansAfter(await repository.saveWakePlan({ ...input, active: false }));
+      setDeviceSchedule((state) => ({ ...state, [created.id]: { status: 'not-scheduled' } }));
+      return created;
+    }),
+    toggleWakePlan: (id) => changeAlarm(async () => {
+      const current = plansRef.current.find((plan) => plan.id === id);
+      if (!current) throw new Error('This alarm no longer exists.');
       const active = current.status !== 'Active';
-      if (active && !permissionsReady) throw new Error('Review Android wake permissions before activating this alarm.');
-      if (!active) await cancelWakeNotification(id);
-      const next = await repository.setWakePlanActive(id, active);
-      const merged = await loadWakePlans();
-      const updated = merged.find((plan) => plan.id === id) ?? next;
-      if (active) await schedulePlan(updated); else setDeviceSchedule((state) => ({ ...state, [id]: { status: 'not-scheduled' } }));
-    },
-    deleteWakePlan: async (id) => {
-      await cancelWakeNotification(id);
-      await repository.deleteWakePlan(id);
-      setWakePlans((plans) => plans.filter((plan) => plan.id !== id));
+      if (active) await requireWakePermissions('turning this alarm on');
+      const updated = await plansAfter(await repository.setWakePlanActive(id, active));
+      if (active) await armPlan(updated); else await disarmPlan(id);
+    }),
+    deleteWakePlan: (id) => changeAlarm(async () => {
+      try {
+        await repository.deleteWakePlan(id);
+      } catch (caught) {
+        // Already deleted, from another phone or a request whose answer was lost.
+        if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
+      }
+      applyPlans(plansRef.current.filter((plan) => plan.id !== id));
       setWakeOccurrences((items) => items.filter((item) => item.wakePlanId !== id));
       setDeviceSchedule((state) => { const next = { ...state }; delete next[id]; return next; });
-    },
-    testWakeAlarm: async (id) => {
-      const plan = wakePlans.find((item) => item.id === id);
-      if (!plan) throw new Error('Wake plan was not found.');
-      await scheduleWakeSoundTest(id, plan.soundKey);
-    },
-    refreshDeviceSchedule: async () => {
-      const scheduledPlanIds = new Set(await getScheduledWakePlanIds());
-      setDeviceSchedule((current) => {
-        const next = { ...current };
-        wakePlans.forEach((plan) => {
-          next[plan.id] = plan.status === 'Active' && scheduledPlanIds.has(plan.id)
-            ? { status: 'scheduled' }
-            : { status: 'not-scheduled' };
-        });
-        return next;
-      });
-    },
-    setDifficulty: async (id, difficulty) => { await repository.setWakeDifficulty(id, difficulty); setWakePlans((plans) => plans.map((plan) => plan.id === id ? { ...plan, difficulty } : plan)); },
-    retryHydration: hydrate,
-  }), [chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, permissionsReady, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, wakePlans]);
+      await cancelWakeNotification(id);
+    }),
+    refreshDeviceSchedule: () => oneAtATime(async () => {
+      const ringable = new Set(await getScheduledWakePlanIds());
+      setDeviceSchedule((current) => Object.fromEntries(plansRef.current.map((plan): [string, DeviceScheduleState] => {
+        if (plan.status !== 'Active') return [plan.id, { status: 'not-scheduled' }];
+        if (ringable.has(plan.id)) return [plan.id, { status: 'scheduled' }];
+        // Keep the reason it failed: "not set" alone tells nobody what to do about it.
+        return [plan.id, current[plan.id]?.status === 'error' ? current[plan.id]! : { status: 'not-scheduled' }];
+      })));
+    }),
+    retryHydration: refresh,
+    // The functions above read refs, not captured state.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }), [chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, wakePlans]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

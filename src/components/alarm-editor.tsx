@@ -7,6 +7,7 @@ import { Touchable } from './motion';
 import { AlarmDatePicker, AlarmTimePicker, formatAlarmTime } from './alarm-time-picker';
 import { ChallengePractice } from './challenge-practice';
 import type { RepositoryCircleMember, RepositoryCommitment, RepositoryWakePlan, UiDifficulty } from './zo-zar-repository';
+import { isPermissionProblem } from '@/lib/alarm-schedule';
 import { IconSize, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
 import { wakeSoundLabel } from '@/services/notification-service';
 import type { WakeSoundKey } from '@/types/domain';
@@ -55,8 +56,6 @@ const difficultyDetail: Record<UiDifficulty, string> = {
 };
 
 const graceOptions = [5, 10, 15, 20];
-
-const PERMISSION_ERROR = /permission|exact-alarm|notification|do not disturb|device/i;
 
 function parseTime(value: string) {
   const match = value.match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
@@ -533,7 +532,7 @@ export function AlarmEditor({
           <Text accessibilityRole="alert" style={styles.errorText}>
             {error}
           </Text>
-          {onReviewPermissions && PERMISSION_ERROR.test(error) ? (
+          {onReviewPermissions && isPermissionProblem(error) ? (
             <Touchable
               accessibilityRole="button"
               accessibilityLabel="Review wake permissions"

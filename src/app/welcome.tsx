@@ -8,13 +8,14 @@ import { NightSky } from '@/components/night-sky';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { PrimaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { nextRing } from '@/lib/alarm-schedule';
 import {
+  MINUTES_PER_DAY,
   clockParts,
   dayPart,
   describeDuration,
+  longDate,
   minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 import { ZozarMark } from '@/components/zozar-mark';
@@ -49,7 +50,10 @@ export default function WelcomeRoute() {
   const firstName = (userName || '').trim().split(/\s+/)[0];
 
   const wake = useMemo(
-    () => wakePlans.find((plan) => plan.status === 'Active' && !plan.isEmpty) ?? null,
+    () =>
+      wakePlans
+        .filter((plan) => plan.status === 'Active' && !plan.isEmpty)
+        .sort((a, b) => (nextRing(a)?.getTime() ?? Infinity) - (nextRing(b)?.getTime() ?? Infinity))[0] ?? null,
     [wakePlans],
   );
 
@@ -65,17 +69,19 @@ export default function WelcomeRoute() {
   const greeting = firstName ? `${greetingFor[dayPart(now.getHours())]}, ${firstName}.` : `${greetingFor[dayPart(now.getHours())]}.`;
   const wakeMinutes = wake ? minutesOf(wake.time) : null;
   const time = wakeMinutes === null ? null : clockParts(wakeMinutes);
-  const untilWake = wakeMinutes === null ? null : minutesUntil(wakeMinutes, nowMinutes(now));
+  const next = wake ? nextRing(wake, now) : null;
+  const untilWake = next ? Math.round((next.getTime() - now.getTime()) / 60_000) : null;
   const schedule = wake ? deviceSchedule[wake.id]?.status : undefined;
 
   // "From now" is the planned gap to the alarm, never a claim about sleep.
   const beneath = (() => {
-    if (untilWake === null) return 'No alarm is set for tomorrow.';
+    if (!next || untilWake === null) return wake ? 'The date of this alarm has passed.' : 'No alarm is set for tomorrow.';
+    if (untilWake >= MINUTES_PER_DAY) return `${longDate(next)}.`;
     if (untilWake < 60) return `In ${describeDuration(untilWake)}.`;
     return `${describeDuration(untilWake)} from now.`;
   })();
   const beneathSpoken =
-    untilWake === null ? beneath : untilWake < 60 ? `In ${speakDuration(untilWake)}.` : `${speakDuration(untilWake)} from now.`;
+    untilWake === null || untilWake >= MINUTES_PER_DAY ? beneath : untilWake < 60 ? `In ${speakDuration(untilWake)}.` : `${speakDuration(untilWake)} from now.`;
 
   // Only the native module's own confirmation counts as scheduled; anything else is
   // stated, not hidden, because this is the screen people glance at before sleeping.

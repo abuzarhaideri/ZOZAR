@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Modal, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 
 import {
   AlarmEditor,
@@ -15,13 +15,12 @@ import { Touchable, announce, webActiveThumb } from '@/components/motion';
 import { IconSize, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
 import { isProtected } from '@/components/zo-zar-repository';
 import { useZOZARStore, type WakePlan } from '@/components/zo-zar-store';
+import { isPermissionProblem } from '@/lib/alarm-schedule';
 import { clockParts } from '@/lib/time';
-import { getWakePermissionStatus } from '@/services/permission-onboarding';
 import { scheduleWakeSoundTest } from '@/services/notification-service';
 import type { WakeSoundKey } from '@/types/domain';
 
 const MAX_WAKE_PLANS = 3;
-const PERMISSION_ERROR = /permission|exact-alarm|notification|do not disturb|device/i;
 
 function dateKey(value: Date) {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
@@ -58,7 +57,6 @@ export default function WakeRoute() {
     toggleWakePlan,
     deleteWakePlan,
     refreshDeviceSchedule,
-    setPermissionsReady,
     isHydrating,
   } = useZOZARStore();
   const params = useLocalSearchParams<{ edit?: string }>();
@@ -71,20 +69,6 @@ export default function WakeRoute() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const dirtyRef = useRef(false);
   const handledEdit = useRef<string | null>(null);
-
-  const refreshPermissions = useCallback(async () => {
-    try {
-      const next = await getWakePermissionStatus();
-      setPermissionsReady(next.readyForWake);
-    } catch {
-      setPermissionsReady(false);
-    }
-  }, [setPermissionsReady]);
-
-  useFocusEffect(useCallback(() => {
-    void refreshPermissions();
-    return undefined;
-  }, [refreshPermissions]));
 
   const planSignature = wakePlans.map((plan) => `${plan.id}:${plan.status}:${plan.occurrenceId ?? ''}`).join('|');
   useEffect(() => {
@@ -220,7 +204,7 @@ export default function WakeRoute() {
       <Text accessibilityRole="alert" style={wake.noticeText}>
         {message}
       </Text>
-      {PERMISSION_ERROR.test(message) ? (
+      {isPermissionProblem(message) ? (
         <Touchable
           accessibilityRole="button"
           accessibilityLabel="Review wake permissions"

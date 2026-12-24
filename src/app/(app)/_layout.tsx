@@ -1,7 +1,8 @@
-import { Tabs } from 'expo-router';
+import { Redirect, Tabs } from 'expo-router';
 import { View, type ColorValue } from 'react-native';
 
 import { Fonts, IconSize } from '@/constants/theme';
+import { useZOZARStore } from '@/components/zo-zar-store';
 import { Icon, Icons, useZOZARTheme } from '@/components/zo-zar-ui';
 
 /**
@@ -35,6 +36,11 @@ function TabIcon({
 
 export default function AppLayout() {
   const { theme } = useZOZARTheme();
+  const { session, sessionHydrated } = useZOZARStore();
+
+  // A session can end while these screens are open. Left here, they would show someone an
+  // empty app and "no alarm set" while their alarms are still set on the phone.
+  if (sessionHydrated && !session) return <Redirect href={'/sign-in' as never} />;
 
   return (
     <Tabs

@@ -16,6 +16,7 @@ import {
   useZOZARTheme,
 } from '@/components/zo-zar-ui';
 import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { isPermissionProblem, nextRing } from '@/lib/alarm-schedule';
 import {
   dayPart,
   describeDuration,
@@ -80,6 +81,16 @@ function minutesToRing(plan: WakePlan, now: Date): number | null {
   return minutesUntil(minutesOf(plan.time), nowMinutes(now));
 }
 
+/** Turning a one-time alarm to an hour already gone today means that hour tomorrow. */
+function movedDate(plan: WakePlan, minutes: number): { scheduledDate?: string } {
+  const time = formatMinutes(minutes);
+  if (plan.scheduleType !== 'once' || nextRing({ ...plan, time })) return {};
+  const next = nextRing({ ...plan, scheduleType: 'daily', time });
+  if (!next) return {};
+  const two = (value: number) => String(value).padStart(2, '0');
+  return { scheduledDate: `${next.getFullYear()}-${two(next.getMonth() + 1)}-${two(next.getDate())}` };
+}
+
 function commitmentWhen(item: Commitment, now: Date) {
   const starts = validDate(item.startsAt);
   const time = displayTime(item.time);
@@ -98,6 +109,7 @@ export default function WakeHomeRoute() {
     deviceSchedule,
     members,
     hydrationError,
+    isHydrating,
     toggleCommitment,
     toggleWakePlan,
     updateWakePlan,
@@ -208,11 +220,15 @@ export default function WakeHomeRoute() {
 
   async function moveWake(minutes: number) {
     if (!plan) return;
+    setToggleError(null);
     try {
-      await updateWakePlan(plan.id, { time: formatMinutes(minutes) });
-    } catch {
-      // The dial re-renders from the store, so a rejected turn settles back on the saved
-      // time. A toast here would interrupt a gesture that has already ended.
+      await updateWakePlan(plan.id, { time: formatMinutes(minutes), ...movedDate(plan, minutes) });
+    } catch (caught) {
+      // The dial settles back on the saved time, which on its own looks like a slip of the
+      // finger. Someone who believes they moved their alarm has to be told they did not.
+      const message = caught instanceof Error ? caught.message : 'That alarm could not be changed.';
+      setToggleError(message);
+      announce(message);
     }
   }
 
@@ -232,6 +248,10 @@ export default function WakeHomeRoute() {
     }
   }
 
+  // A change that just failed is what the person is looking at; a standing problem waits.
+  const problem = toggleError ?? (blocked ? device?.error ?? 'This phone could not set the alarm.' : null);
+  const problemTitle = toggleError ? 'That did not change' : 'This alarm can’t ring yet';
+
   const switchLabel = plan ? `Wake alarm at ${displayTime(plan.time)}` : 'Wake alarm';
 
   return (
@@ -250,12 +270,13 @@ export default function WakeHomeRoute() {
         <Touchable
           accessibilityRole="button"
           accessibilityLabel={`Your data did not load. ${hydrationError} Double tap to try again.`}
+          accessibilityState={{ busy: isHydrating }}
           onPress={() => void retryHydration()}
           rippleColor={theme.error}
           style={local.notice}
         >
           <Text style={local.noticeTitle}>Your data did not load</Text>
-          <Text style={local.noticeDetail}>{hydrationError} Tap to try again.</Text>
+          <Text style={local.noticeDetail}>{hydrationError} {isHydrating ? 'Trying again…' : 'Tap to try again.'}</Text>
         </Touchable>
       ) : null}
 
@@ -302,25 +323,26 @@ export default function WakeHomeRoute() {
         </View>
       ) : null}
 
-      {blocked || toggleError ? (
+      {problem && isPermissionProblem(problem) ? (
         <Touchable
           accessibilityRole="button"
-          accessibilityLabel={`${blocked ? 'This alarm cannot ring.' : 'The alarm could not be changed.'} ${
-            (blocked ? device?.error : toggleError) ?? ''
-          } Double tap to review Android alarm permissions.`}
+          accessibilityLabel={`${problemTitle}. ${problem} Double tap to review Android alarm permissions.`}
           onPress={() => router.push('/permissions' as never)}
           rippleColor={theme.error}
           style={local.notice}
         >
-          <Text style={local.noticeTitle}>{blocked ? 'Android is blocking this alarm' : 'That did not change'}</Text>
-          <Text style={local.noticeDetail}>
-            {(blocked ? device?.error : toggleError) ?? 'Android has not allowed the alarm to be scheduled.'}
-          </Text>
+          <Text style={local.noticeTitle}>{problemTitle}</Text>
+          <Text style={local.noticeDetail}>{problem}</Text>
           <View style={local.noticeAction}>
             <Text style={local.noticeLink}>Review permissions</Text>
             <Icon as={Icons.chevronRight} size={IconSize.sm} color={theme.error} />
           </View>
         </Touchable>
+      ) : problem ? (
+        <View accessible accessibilityRole="alert" style={local.notice}>
+          <Text style={local.noticeTitle}>{problemTitle}</Text>
+          <Text style={local.noticeDetail}>{problem}</Text>
+        </View>
       ) : null}
 
       <View style={local.rows}>

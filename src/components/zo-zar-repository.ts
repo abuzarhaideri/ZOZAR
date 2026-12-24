@@ -3,6 +3,7 @@ import { Platform } from 'react-native';
 
 import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
 import type { PushTokenRegistration } from '@/services/push-token-service';
+import { nextRing } from '@/lib/alarm-schedule';
 import { isApiConfigured } from '@/lib/api-client';
 import { createRestRepository } from './rest-repository';
 import type {
@@ -109,12 +110,12 @@ export type ZOZARRepository = {
   updateWakePlan: (id: string, input: Partial<RepositoryWakePlanInput>) => Promise<RepositoryWakePlan>;
   deleteWakePlan: (id: string) => Promise<void>;
   listWakeOccurrences: (wakePlanId?: string) => Promise<RepositoryWakeOccurrence[]>;
-  getWakeOccurrence: (occurrenceId: string) => Promise<RepositoryWakeOccurrence | null>;
   setWakePlanActive: (id: string, active: boolean) => Promise<RepositoryWakePlan>;
   setWakeDifficulty: (id: string, difficulty: UiDifficulty) => Promise<void>;
   saveWakePlan: (input: RepositoryWakePlanInput) => Promise<RepositoryWakePlan>;
-  confirmWake: (occurrenceId: string) => Promise<void>;
-  recordWakeSnooze: (occurrenceId: string) => Promise<void>;
+  /** Records that someone got up for one ring, named by its alarm and the time it was due. */
+  confirmRing: (planId: string, scheduledFor: Date, at: Date) => Promise<void>;
+  snoozeRing: (planId: string, scheduledFor: Date, at: Date) => Promise<void>;
   listCircleMembers: () => Promise<RepositoryCircleMember[]>;
   inviteCircleMember: (email: string) => Promise<void>;
   respondToCircleInvitation: (id: string, accept: boolean) => Promise<void>;
@@ -559,6 +560,19 @@ function localRepository(): ZOZARRepository {
     return withOccurrence(next) as RepositoryWakePlan;
   }
 
+  /** Settles one ring and moves its plan on: to the next day, or off if it was a one-time alarm. */
+  function confirmLocalRing(planId: string, scheduledFor: Date) {
+    const plan = wakePlans.find((item) => item.id === planId);
+    if (!plan) return;
+    wakeOccurrences = wakeOccurrences.map((item) =>
+      item.wakePlanId === planId && new Date(item.scheduledFor).getTime() <= scheduledFor.getTime() && ['scheduled', 'ringing', 'missed'].includes(item.status)
+        ? { ...item, status: 'confirmed' }
+        : item);
+    if (plan.status !== 'Active') return;
+    if (nextRing(plan)) scheduleLocalOccurrence(plan);
+    else updateLocalPlan(planId, { active: false });
+  }
+
   function createLocalPlan(input: RepositoryWakePlanInput) {
     if (wakePlans.length >= MAX_WAKE_PLANS) throw new Error('You can save up to three wake plans.');
     const next = localPlanFromInput({ ...input, active: false }, `local-wake-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -628,12 +642,11 @@ function localRepository(): ZOZARRepository {
       wakeOccurrences = wakeOccurrences.filter((item) => item.wakePlanId !== id);
     }),
     listWakeOccurrences: read((wakePlanId?: string) => wakeOccurrences.filter((item) => !wakePlanId || item.wakePlanId === wakePlanId)),
-    getWakeOccurrence: read((occurrenceId: string) => wakeOccurrences.find((item) => item.id === occurrenceId) ?? null),
     setWakePlanActive: write((id: string, active: boolean) => updateLocalPlan(id, { active })),
     setWakeDifficulty: write((id: string, difficulty: UiDifficulty) => { updateLocalPlan(id, { difficulty }); }),
     saveWakePlan: write((input: RepositoryWakePlanInput) => input.id ? updateLocalPlan(input.id, input) : createLocalPlan(input)),
-    confirmWake: write((occurrenceId: string) => { if (!wakeOccurrences.some((item) => item.id === occurrenceId)) throw new Error('No active wake occurrence is available to confirm.'); wakeOccurrences = wakeOccurrences.map((item) => item.id === occurrenceId ? { ...item, status: 'confirmed' } : item); }),
-    recordWakeSnooze: async () => undefined,
+    confirmRing: write((planId: string, scheduledFor: Date) => confirmLocalRing(planId, scheduledFor)),
+    snoozeRing: async () => undefined,
     listCircleMembers: read(() => members),
     inviteCircleMember: write((email: string) => { const name = email.split('@')[0]; members = [...members, { id: `local-member-${Date.now()}`, name, initials: initials(name), detail: 'Invited, waiting for them', status: 'Pending', relationship: 'outgoing' }]; }),
     respondToCircleInvitation: write((id: string, accept: boolean) => {

@@ -7,8 +7,11 @@ import {
   isApiConfigured,
   peekAccessToken,
   readStoredRefreshToken,
+  readStoredUser,
+  refreshSession,
   uploadToPresignedUrl,
   type AuthSession,
+  type StoredUser,
 } from '@/lib/api-client';
 import type { PushTokenRegistration } from '@/services/push-token-service';
 import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
@@ -226,12 +229,12 @@ export class RestRepository implements ZOZARRepository {
 
   private async adopt(session: AuthSession): Promise<RepositorySession> {
     await adoptSession(session);
-    this.userId = session.user.id;
-    return {
-      userId: session.user.id,
-      email: session.user.email,
-      displayName: session.user.displayName,
-    };
+    return this.signedInAs(session.user);
+  }
+
+  private signedInAs(user: StoredUser): RepositorySession {
+    this.userId = user.id;
+    return { userId: user.id, email: user.email, displayName: user.displayName };
   }
 
   async signUp(name: string, email: string, password: string) {
@@ -251,24 +254,26 @@ export class RestRepository implements ZOZARRepository {
   }
 
   /**
-   * Restores a session from the stored refresh token.
+   * Restores the session stored on this phone.
+   *
+   * Does not wait for the server when it knows who was signed in: an alarm app has to open
+   * at six in the morning with no signal. The first request renews the token, and if the
+   * server refuses it `onSessionRejected` ends the session then.
    *
    * Returns null rather than throwing when there is no usable token: "not signed in" is
    * the normal state on a fresh install, not an error to surface.
    */
   async restoreSession(): Promise<RepositorySession | null> {
-    const stored = await readStoredRefreshToken();
-    if (!stored) return null;
+    if (!(await readStoredRefreshToken())) return null;
+    const known = await readStoredUser();
+    if (known) return this.signedInAs(known);
 
+    // Signed in by a version that did not store who; ask once.
     try {
-      const session = await apiPublic<AuthSession>('/auth/refresh', { refreshToken: stored });
-      return this.adopt(session);
+      return this.signedInAs((await refreshSession()).user);
     } catch (error) {
-      // A network failure must not look like a signed-out user, or a commuter in a tunnel
-      // gets logged out. Only an actual rejection clears the stored credential.
-      if (error instanceof ApiError && error.code === 'network') throw error;
-      await clearSession();
-      return null;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 400)) return null;
+      throw error;
     }
   }
 
@@ -277,7 +282,7 @@ export class RestRepository implements ZOZARRepository {
     if (stored) {
       // Best effort: the local session is cleared regardless, since a user who taps sign
       // out must end up signed out even with no connectivity.
-      await apiPublic('/auth/sign-out', { refreshToken: stored }).catch(() => undefined);
+      await apiPublic('/auth/sign-out', { refreshToken: stored }, 5_000).catch(() => undefined);
     }
     this.userId = null;
     this.threads.clear();
@@ -395,20 +400,6 @@ export class RestRepository implements ZOZARRepository {
     return occurrences.map(mapOccurrence);
   }
 
-  async getWakeOccurrence(occurrenceId: string): Promise<RepositoryWakeOccurrence | null> {
-    try {
-      const { occurrence } = await apiRequest<{ occurrence: ServerOccurrence }>(
-        `/v1/wake-occurrences/${occurrenceId}`,
-      );
-      return mapOccurrence(occurrence);
-    } catch (error) {
-      // A missing occurrence is an expected outcome when a plan was edited since the
-      // alarm was scheduled, so it reads as null rather than an error.
-      if (error instanceof ApiError && error.code === 'not_found') return null;
-      throw error;
-    }
-  }
-
   async setWakePlanActive(id: string, active: boolean): Promise<RepositoryWakePlan> {
     const { wakePlan } = await apiRequest<{ wakePlan: ServerWakePlan }>(`/v1/wake-plans/${id}/active`, {
       method: 'POST',
@@ -437,12 +428,19 @@ export class RestRepository implements ZOZARRepository {
     return this.createWakePlan(input);
   }
 
-  async confirmWake(occurrenceId: string): Promise<void> {
-    await apiRequest(`/v1/wake-occurrences/${occurrenceId}/confirm`, { method: 'POST' });
+  async confirmRing(planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await this.reportRing('confirm-ring', planId, scheduledFor, at);
   }
 
-  async recordWakeSnooze(occurrenceId: string): Promise<void> {
-    await apiRequest(`/v1/wake-occurrences/${occurrenceId}/snooze`, { method: 'POST' });
+  async snoozeRing(planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await this.reportRing('snooze-ring', planId, scheduledFor, at);
+  }
+
+  private async reportRing(event: 'confirm-ring' | 'snooze-ring', planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await apiRequest(`/v1/wake-plans/${encodeURIComponent(planId)}/${event}`, {
+      method: 'POST',
+      body: JSON.stringify({ scheduledFor: scheduledFor.toISOString(), at: at.toISOString() }),
+    });
   }
 
   private async fetchConnections(): Promise<ServerConnection[]> {

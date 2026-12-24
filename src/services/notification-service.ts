@@ -4,8 +4,9 @@
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
+import { SOUND_TEST_PREFIX } from '@/lib/alarm-schedule';
 import type { WakeSoundKey } from '@/types/domain';
-import { cancelAlarm, completeAlarm, getScheduledAlarms, scheduleAlarm } from '../../modules/zo-zar-exact-alarm';
+import { cancelAlarm, getScheduledAlarms, scheduleAlarm } from '../../modules/zo-zar-exact-alarm';
 
 // Channel settings are immutable once created by Android. Bump this when the
 // alarm behavior changes so an older user-controlled channel cannot win.
@@ -42,10 +43,15 @@ export type WakeNotificationInput = {
   title?: string;
   body?: string;
   wakeId?: string;
-  occurrenceId?: string | null;
+  /** Marks a sound check, which must never count as a wake. */
+  isTest?: boolean;
   difficulty?: 'Easy' | 'Medium' | 'Hard';
   soundKey?: WakeSoundKey;
 };
+
+function localDateKey(date: Date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
 
 let handlerConfigured = false;
 
@@ -199,10 +205,10 @@ export async function scheduleWakeNotifications(input: WakeNotificationInput): P
       if (recurrence.type === 'daily') fireAt = candidate;
     }
     if (!fireAt) throw new Error('The next alarm time could not be calculated.');
-    await cancelAlarm(wakeId).catch(() => undefined);
+    // Replaces any earlier alarm with this id. Not cancelled first: if Android refuses the
+    // new time, the old alarm has to stay armed.
     await scheduleAlarm({
       alarmId: wakeId,
-      occurrenceId: input.occurrenceId,
       triggerAtMillis: fireAt.getTime(),
       title: input.title ?? 'ZO-ZAR wake alarm',
       difficulty: input.difficulty ?? 'Medium',
@@ -211,6 +217,8 @@ export async function scheduleWakeNotifications(input: WakeNotificationInput): P
       hour,
       minute,
       weekdays: recurrence.type === 'weekly' ? recurrence.weekdays : [],
+      localDate: recurrence.type === 'once' ? localDateKey(fireAt) : null,
+      isTest: input.isTest ?? false,
       snoozeCount: 0,
     });
     return [wakeId];
@@ -281,11 +289,6 @@ export async function cancelWakeNotification(wakeId: string): Promise<void> {
   await Promise.all(matching.map((request) => Notifications.cancelScheduledNotificationAsync(request.identifier)));
 }
 
-export async function completeWakeAlarm(wakeId: string): Promise<void> {
-  if (Platform.OS === 'android') { await completeAlarm(wakeId); return; }
-  await cancelWakeNotification(wakeId);
-}
-
 export async function cancelAllWakeNotifications(): Promise<void> {
   if (Platform.OS === 'web') return;
   const scheduled = await Notifications.getAllScheduledNotificationsAsync();
@@ -302,8 +305,9 @@ export async function getScheduledWakeNotifications(): Promise<Notifications.Not
   return scheduled.filter((request) => request.content.data?.type === 'wake-alarm');
 }
 
+/** The plans that will really ring on this phone. */
 export async function getScheduledWakePlanIds(): Promise<string[]> {
-  if (Platform.OS === 'android') return (await getScheduledAlarms()).map((alarm) => alarm.alarmId);
+  if (Platform.OS === 'android') return (await getScheduledAlarms()).filter((alarm) => alarm.armed).map((alarm) => alarm.alarmId);
   return (await getScheduledWakeNotifications()).map((request) => String(request.content.data?.wakeId ?? '')).filter(Boolean);
 }
 
@@ -334,6 +338,17 @@ export async function scheduleCommitmentReminder(commitmentId: string, fireAt: D
   });
 }
 
+/** Signing out: reminders name what someone has planned, so they go with the account. */
+export async function cancelAllCommitmentReminders(): Promise<void> {
+  if (Platform.OS === 'web') return;
+  const scheduled = await Notifications.getAllScheduledNotificationsAsync();
+  await Promise.all(
+    scheduled
+      .filter((request) => request.content.data?.type === 'commitment-reminder')
+      .map((request) => Notifications.cancelScheduledNotificationAsync(request.identifier)),
+  );
+}
+
 export async function cancelCommitmentReminder(commitmentId: string): Promise<void> {
   if (Platform.OS === 'web') return;
   const scheduled = await Notifications.getAllScheduledNotificationsAsync();
@@ -351,7 +366,7 @@ export async function scheduleWakeSoundTest(planId: string, soundKey: WakeSoundK
   if (Platform.OS === 'web') {
     throw new Error('Alarm sound checks are available in the Android preview build.');
   }
-  const testWakeId = `wake-sound-test-${planId}-${Date.now()}`;
+  const testWakeId = `${SOUND_TEST_PREFIX}${planId}-${Date.now()}`;
   return scheduleWakeNotification({
     id: testWakeId,
     wakeId: testWakeId,
@@ -361,5 +376,6 @@ export async function scheduleWakeSoundTest(planId: string, soundKey: WakeSoundK
     body: 'This is a sound check for your wake alarm. Your saved alarm was not changed.',
     soundKey,
     difficulty: 'Easy',
+    isTest: true,
   });
 }

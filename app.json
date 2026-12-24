@@ -13,6 +13,7 @@
     "android": {
       "package": "com.zozar.app",
       "versionCode": 6,
+      "allowBackup": false,
       "permissions": [
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.RECORD_AUDIO",
