@@ -308,6 +308,138 @@ suite('wake routes', () => {
     });
   });
 
+  describe('confirming by ring', () => {
+    const MINUTE = 60_000;
+    const DAY = 86_400_000;
+
+    async function planId(body: Record<string, unknown> = {}) {
+      return (await createPlan(body)).body.wakePlan.id as string;
+    }
+    function ring(id: string, action: 'confirm-ring' | 'snooze-ring', scheduledFor: Date, at = new Date(), withToken = token) {
+      return request(`/v1/wake-plans/${id}/${action}`, {
+        method: 'POST',
+        token: withToken,
+        body: JSON.stringify({ scheduledFor: scheduledFor.toISOString(), at: at.toISOString() }),
+      });
+    }
+    async function occurrences() {
+      return (await request('/v1/wake-occurrences', { token })).body.occurrences as Record<string, any>[];
+    }
+    /** Pretends the queued ring was due at `when`. */
+    async function moveQueuedTo(when: Date) {
+      await getDatabase().execute(
+        sql`update ${schema.wakeOccurrences} set scheduled_for = ${when.toISOString()} where status = 'scheduled'`,
+      );
+    }
+
+    it('confirms each morning of a daily alarm separately', async () => {
+      // The regression: the phone re-sent the first day's occurrence id every day, so every
+      // later morning stayed unconfirmed and was reported as missed.
+      const tuesday = new Date(Math.floor(Date.now() / MINUTE) * MINUTE - 5 * MINUTE);
+      const monday = new Date(tuesday.getTime() - DAY);
+      const localTime = tuesday.toLocaleTimeString('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit' });
+      const id = await planId({ localTime });
+      await moveQueuedTo(monday);
+
+      expect((await ring(id, 'confirm-ring', monday, new Date(monday.getTime() + 2 * MINUTE))).status).toBe(200);
+      expect((await ring(id, 'confirm-ring', tuesday)).status).toBe(200);
+
+      const confirmed = (await occurrences()).filter((item) => item.status === 'confirmed');
+      expect(confirmed.map((item) => item.scheduledFor).sort()).toEqual([monday.toISOString(), tuesday.toISOString()]);
+    });
+
+    it('queues the next ring of a repeating alarm without waiting for the worker', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 5 * MINUTE);
+      await moveQueuedTo(due);
+      await ring(id, 'confirm-ring', due);
+
+      const queued = (await occurrences()).filter((item) => item.status === 'scheduled');
+      expect(queued).toHaveLength(1);
+      expect(new Date(queued[0]!.scheduledFor).getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it('records when the person got up, not when a delayed event arrived', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 3 * 60 * MINUTE);
+      const up = new Date(due.getTime() + 4 * MINUTE);
+      await moveQueuedTo(due);
+      const { body } = await ring(id, 'confirm-ring', due, up);
+      expect(body.occurrence.confirmedAt).toBe(up.toISOString());
+    });
+
+    it('is idempotent, so a queued event can be sent twice', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 5 * MINUTE);
+      await moveQueuedTo(due);
+      const first = await ring(id, 'confirm-ring', due, new Date(due.getTime() + MINUTE));
+      const second = await ring(id, 'confirm-ring', due, new Date(due.getTime() + 3 * MINUTE));
+      expect(second.status).toBe(200);
+      expect(second.body.occurrence).toMatchObject({ id: first.body.occurrence.id, confirmedAt: first.body.occurrence.confirmedAt });
+    });
+
+    it('matches the same morning when the phone is in another time zone', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 100 * MINUTE);
+      await moveQueuedTo(due);
+      await ring(id, 'confirm-ring', new Date(due.getTime() + 90 * MINUTE));
+      const settled = (await occurrences()).filter((item) => item.status === 'confirmed');
+      expect(settled.map((item) => item.scheduledFor)).toEqual([due.toISOString()]);
+    });
+
+    it('confirms a ring whose alarm was edited before the event arrived', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 5 * MINUTE);
+      await moveQueuedTo(due);
+      await request(`/v1/wake-plans/${id}`, { method: 'PATCH', token, body: JSON.stringify({ difficulty: 'hard' }) });
+      const { status, body } = await ring(id, 'confirm-ring', due);
+      expect(status).toBe(200);
+      expect(body.occurrence).toMatchObject({ status: 'confirmed', scheduledFor: due.toISOString() });
+    });
+
+    it('switches a one-time alarm off once it is confirmed, and refuses to switch it back on', async () => {
+      const id = await planId({ scheduleType: 'once', scheduledDate: '2099-01-01' });
+      const due = new Date(Date.now() - 5 * MINUTE);
+      await moveQueuedTo(due);
+      await getDatabase().execute(sql`update ${schema.wakePlans} set scheduled_date = '2020-01-01'`);
+      await ring(id, 'confirm-ring', due);
+
+      expect((await request('/v1/wake-plans', { token })).body.wakePlans[0].isActive).toBe(false);
+      const again = await request(`/v1/wake-plans/${id}/active`, { method: 'POST', token, body: JSON.stringify({ active: true }) });
+      expect(again.status).toBe(400);
+      expect(again.body.error.message).toMatch(/date has passed/);
+    });
+
+    it('keeps a one-time alarm on if it was moved to a new date before the event arrived', async () => {
+      const id = await planId({ scheduleType: 'once', scheduledDate: '2099-01-01' });
+      await ring(id, 'confirm-ring', new Date(Date.now() - 5 * MINUTE));
+      expect((await request('/v1/wake-plans', { token })).body.wakePlans[0].isActive).toBe(true);
+    });
+
+    it('counts a retried snooze once and never reopens a settled wake', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 5 * MINUTE);
+      await moveQueuedTo(due);
+      await ring(id, 'snooze-ring', due);
+      expect((await ring(id, 'snooze-ring', due)).body.occurrence).toMatchObject({ status: 'ringing', snoozeCount: 1 });
+      await ring(id, 'confirm-ring', due);
+      expect((await ring(id, 'snooze-ring', due)).body.occurrence.status).toBe('confirmed');
+    });
+
+    it('rejects a ring that has not happened, and one too old to matter', async () => {
+      const id = await planId();
+      expect((await ring(id, 'confirm-ring', new Date(Date.now() + DAY))).status).toBe(400);
+      expect((await ring(id, 'confirm-ring', new Date(Date.now() - 40 * DAY))).status).toBe(400);
+    });
+
+    it('hides another user’s alarm', async () => {
+      const id = await planId();
+      const due = new Date(Date.now() - 5 * MINUTE);
+      expect((await ring(id, 'confirm-ring', due, new Date(), otherToken)).status).toBe(404);
+      expect((await ring(id, 'snooze-ring', due, new Date(), otherToken)).status).toBe(404);
+    });
+  });
+
   it('deletes a plan and its queued rings', async () => {
     const { body } = await createPlan();
     expect((await request(`/v1/wake-plans/${body.wakePlan.id}`, { method: 'DELETE', token })).status).toBe(204);

@@ -19,6 +19,9 @@ import { getStorage } from '@/lib/storage';
  * rather than one long invocation holding a connection open. */
 const BATCH = 100;
 
+/** The alarm's one snooze. Matches the native ring screen's "Snooze 5 minutes". */
+const SNOOZE_MINUTES = 5;
+
 export type TaskReport = Record<string, number>;
 
 /**
@@ -139,7 +142,12 @@ export async function escalateMissedWakes(database: Database = getDatabase()): P
         inArray(schema.wakeOccurrences.status, ['scheduled', 'ringing']),
         // grace_minutes is per occurrence, so the deadline is computed in SQL rather than
         // filtered in memory over every pending row.
-        sql`${schema.wakeOccurrences.scheduledFor} + make_interval(mins => ${schema.wakeOccurrences.graceMinutes}) < now()`,
+        // A snooze moves the ring, so it moves the deadline too: with a five-minute grace,
+        // someone who snoozed would otherwise be reported before the alarm rang again.
+        sql`greatest(
+          ${schema.wakeOccurrences.scheduledFor},
+          ${schema.wakeOccurrences.triggeredAt} + make_interval(mins => ${SNOOZE_MINUTES}::int)
+        ) + make_interval(mins => ${schema.wakeOccurrences.graceMinutes}) < now()`,
       ),
     )
     .orderBy(asc(schema.wakeOccurrences.scheduledFor))
@@ -253,7 +261,9 @@ export async function deliverNotifications(
     .where(
       and(
         inArray(schema.notificationJobs.status, ['pending', 'retry']),
-        lte(schema.notificationJobs.nextAttemptAt, new Date()),
+        // The database's clock on both sides. It stamps new jobs to the microsecond, so a
+        // JavaScript date, truncated to the millisecond, could place one in the future.
+        lte(schema.notificationJobs.nextAttemptAt, sql`now()`),
       ),
     )
     .orderBy(asc(schema.notificationJobs.nextAttemptAt))

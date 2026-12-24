@@ -202,7 +202,13 @@ authRoutes.post('/claim-account', async (c) => {
  * one of them stole it. There is no way to tell which, so the whole family is revoked and
  * both are forced to sign in again. Losing a session is the correct price for detecting
  * a stolen one.
+ *
+ * The exception is a short grace period. A phone that loses its connection after the
+ * server rotated but before the reply arrived still holds the old token, through no fault
+ * of its own, and signing that person out would strand their morning's confirmation.
  */
+const REFRESH_REUSE_GRACE_MS = 60_000;
+
 authRoutes.post('/refresh', async (c) => {
   const body = await parseBody(c, z.object({ refreshToken: z.string().min(1) }));
   const database = getDatabase();
@@ -214,18 +220,12 @@ authRoutes.post('/refresh', async (c) => {
       userId: schema.refreshTokens.userId,
       familyId: schema.refreshTokens.familyId,
       expiresAt: schema.refreshTokens.expiresAt,
-      revokedAt: schema.refreshTokens.revokedAt,
     })
     .from(schema.refreshTokens)
     .where(eq(schema.refreshTokens.tokenHash, presentedHash))
     .limit(1);
 
   if (!existing) throw unauthorized('That session has expired. Sign in again.');
-
-  if (existing.revokedAt) {
-    await revokeFamily(existing.familyId);
-    throw unauthorized('That session was already used elsewhere. Sign in again.');
-  }
 
   if (existing.expiresAt.getTime() <= Date.now()) {
     throw unauthorized('That session has expired. Sign in again.');
@@ -246,9 +246,18 @@ authRoutes.post('/refresh', async (c) => {
 
   const { token, tokenHash } = createRefreshToken();
 
-  // Mark the old token spent and store the new one in the same transaction, so a failure
-  // cannot leave a family with two live tokens or none.
-  await database.transaction(async (tx) => {
+  // Spending the old token and storing the new one is one transaction, so a failure cannot
+  // leave a family with two live tokens or none. The token is claimed first, by an UPDATE
+  // that only matches while it is unspent: two simultaneous requests cannot both win it.
+  const rotated = await database.transaction(async (tx) => {
+    const [claimed] = await tx
+      .update(schema.refreshTokens)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(schema.refreshTokens.id, existing.id), isNull(schema.refreshTokens.revokedAt)))
+      .returning({ id: schema.refreshTokens.id });
+
+    if (!claimed && !(await isRecentRotation(tx, existing.id, existing.familyId))) return false;
+
     const [replacement] = await tx
       .insert(schema.refreshTokens)
       .values({
@@ -259,11 +268,19 @@ authRoutes.post('/refresh', async (c) => {
       })
       .returning({ id: schema.refreshTokens.id });
 
-    await tx
-      .update(schema.refreshTokens)
-      .set({ revokedAt: new Date(), replacedBy: replacement?.id ?? null })
-      .where(eq(schema.refreshTokens.id, existing.id));
+    if (claimed) {
+      await tx
+        .update(schema.refreshTokens)
+        .set({ replacedBy: replacement?.id ?? null })
+        .where(eq(schema.refreshTokens.id, existing.id));
+    }
+    return true;
   });
+
+  if (!rotated) {
+    await revokeFamily(existing.familyId);
+    throw unauthorized('That session was already used elsewhere. Sign in again.');
+  }
 
   return c.json({
     accessToken: await signAccessToken({ userId: user.id, email: user.email }),
@@ -290,6 +307,31 @@ authRoutes.post('/sign-out', async (c) => {
   if (existing) await revokeFamily(existing.familyId);
   return c.body(null, 204);
 });
+
+type Transaction = Parameters<Parameters<ReturnType<typeof getDatabase>['transaction']>[0]>[0];
+
+/**
+ * Whether a spent token was rotated moments ago in a session that is still alive.
+ *
+ * The session has to have a live token left. Signing out and theft detection both revoke
+ * every one, so a token rotated just before either cannot bring the session back.
+ */
+async function isRecentRotation(tx: Transaction, tokenId: string, familyId: string): Promise<boolean> {
+  const [spent] = await tx
+    .select({ revokedAt: schema.refreshTokens.revokedAt, replacedBy: schema.refreshTokens.replacedBy })
+    .from(schema.refreshTokens)
+    .where(eq(schema.refreshTokens.id, tokenId))
+    .limit(1);
+  if (!spent?.revokedAt || !spent.replacedBy) return false;
+  if (Date.now() - spent.revokedAt.getTime() >= REFRESH_REUSE_GRACE_MS) return false;
+
+  const [live] = await tx
+    .select({ id: schema.refreshTokens.id })
+    .from(schema.refreshTokens)
+    .where(and(eq(schema.refreshTokens.familyId, familyId), isNull(schema.refreshTokens.revokedAt)))
+    .limit(1);
+  return live !== undefined;
+}
 
 async function revokeFamily(familyId: string): Promise<void> {
   const database = getDatabase();

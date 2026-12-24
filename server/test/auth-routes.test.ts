@@ -124,9 +124,17 @@ suite('auth routes', () => {
       expect(body?.accessToken).toBeTypeOf('string');
     });
 
+    /** Moves every spent token's rotation into the past, beyond the grace period. */
+    async function agePastGrace() {
+      await getDatabase().execute(
+        sql`update ${schema.refreshTokens} set revoked_at = revoked_at - interval '2 minutes' where revoked_at is not null`,
+      );
+    }
+
     it('refuses to reuse a rotated token', async () => {
       const first = await signUp();
       await post('/auth/refresh', { refreshToken: first });
+      await agePastGrace();
       const replay = await post('/auth/refresh', { refreshToken: first });
       expect(replay.status).toBe(401);
     });
@@ -137,10 +145,37 @@ suite('auth routes', () => {
       const first = await signUp();
       const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
 
+      await agePastGrace();
       await post('/auth/refresh', { refreshToken: first });
 
       const stillValid = await post('/auth/refresh', { refreshToken: second });
       expect(stillValid.status).toBe(401);
+    });
+
+    it('lets a phone that lost the reply to a refresh try again straight away', async () => {
+      const first = await signUp();
+      const lost = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      const retry = await post('/auth/refresh', { refreshToken: first });
+      expect(retry.status).toBe(200);
+      // Neither copy is a sign of theft yet, so both still work.
+      expect((await post('/auth/refresh', { refreshToken: retry.body!.refreshToken })).status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: lost })).status).toBe(200);
+    });
+
+    it('survives two refreshes sent at the same moment', async () => {
+      const first = await signUp();
+      const results = await Promise.all([
+        post('/auth/refresh', { refreshToken: first }),
+        post('/auth/refresh', { refreshToken: first }),
+      ]);
+      expect(results.map((r) => r.status)).toEqual([200, 200]);
+    });
+
+    it('cannot bring a session back after signing out, even within the grace period', async () => {
+      const first = await signUp();
+      const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/sign-out', { refreshToken: second });
+      expect((await post('/auth/refresh', { refreshToken: first })).status).toBe(401);
     });
 
     it('rejects an unknown token', async () => {

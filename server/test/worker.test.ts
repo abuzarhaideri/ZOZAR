@@ -293,6 +293,29 @@ suite('worker tasks', () => {
       expect((await escalateMissedWakes()).escalated).toBe(1);
     });
 
+    it('waits out a snooze before escalating, and still escalates after it', async () => {
+      const connectionId = await connect();
+      const planId = await createPlan({ connectionId, graceMinutes: 5 });
+      const set = (minutesSinceDue: number, minutesSinceSnooze: number) =>
+        getDatabase()
+          .update(schema.wakeOccurrences)
+          .set({
+            status: 'ringing',
+            graceMinutes: 5,
+            scheduledFor: new Date(Date.now() - minutesSinceDue * 60_000),
+            triggeredAt: new Date(Date.now() - minutesSinceSnooze * 60_000),
+          })
+          .where(eq(schema.wakeOccurrences.wakePlanId, planId));
+
+      // Due 7 minutes ago with 5 of grace, but snoozed 6 minutes ago: it rang again only
+      // a minute ago, so nobody should have been told yet.
+      await set(7, 6);
+      expect((await escalateMissedWakes()).escalated).toBe(0);
+
+      await set(13, 11);
+      expect((await escalateMissedWakes()).escalated).toBe(1);
+    });
+
     it('never notifies twice about the same morning, even across repeated runs', async () => {
       // At-least-once scheduling means this runs again on overlap; the trusted person
       // must not be messaged twice.
