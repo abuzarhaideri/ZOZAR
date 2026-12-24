@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { AppState, StyleSheet, Text, View } from 'react-native';
 import { Redirect, router, useLocalSearchParams } from 'expo-router';
 
 import { Icon, Icons, Screen, SecondaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
@@ -32,14 +32,19 @@ export default function WakeConfirmedRoute() {
     let mounted = true;
     // This screen can still be open from the last alarm; its answer is not this one's.
     setSent(null);
-    void syncWakeEvents().then((everything) => {
-      if (!mounted) return;
-      setSent(everything);
-      // Wake then shows the next ring rather than the one just answered.
-      void retryHydration();
-    });
-    return () => { mounted = false; };
-    // Sent once per answer; the store retries whenever the app comes back to the front.
+    let recorded = false;
+    const send = () =>
+      syncWakeEvents().then((everything) => {
+        if (!mounted) return;
+        recorded = everything;
+        setSent(everything);
+        // Wake then shows the next ring rather than the one just answered.
+        void retryHydration();
+      });
+    void send();
+    // The screen says to come back with a connection, so it has to notice when that happens.
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active' && !recorded) void send(); });
+    return () => { mounted = false; subscription.remove(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [answered, params.at, session]);
 

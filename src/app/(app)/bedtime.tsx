@@ -7,14 +7,13 @@ import { NightSky } from '@/components/night-sky';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { BackButton, Icon, Icons, SecondaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { nextRing } from '@/lib/alarm-schedule';
 import {
   MINUTES_PER_DAY,
   clockParts,
   describeDuration,
   longDate,
   minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 
@@ -58,39 +57,23 @@ export default function BedtimeRoute() {
   // Same choice as Wake: the soonest active plan.
   const wake = useMemo(() => {
     const active = wakePlans.filter((plan) => plan.status === 'Active' && !plan.isEmpty);
-    return (
-      [...active].sort((a, b) => {
-        const left = a.occurrenceScheduledFor ? new Date(a.occurrenceScheduledFor).getTime() : Number.MAX_SAFE_INTEGER;
-        const right = b.occurrenceScheduledFor ? new Date(b.occurrenceScheduledFor).getTime() : Number.MAX_SAFE_INTEGER;
-        return left - right;
-      })[0] ?? null
-    );
-  }, [wakePlans]);
+    return active.sort((a, b) => (nextRing(a, now)?.getTime() ?? Infinity) - (nextRing(b, now)?.getTime() ?? Infinity))[0] ?? null;
+  }, [wakePlans, now]);
 
   const hasAnyPlan = wakePlans.some((plan) => !plan.isEmpty);
   const deviceState = wake ? deviceSchedule[wake.id] : undefined;
 
-  /**
-   * Minutes until the wake-up. The concrete occurrence wins when the store has one,
-   * because a weekly plan's next ring may be days away and clock arithmetic alone would
-   * call it "tonight".
-   */
-  const until = useMemo(() => {
-    if (!wake) return null;
-    if (wake.occurrenceScheduledFor) {
-      const at = new Date(wake.occurrenceScheduledFor);
-      const diff = Math.round((at.getTime() - now.getTime()) / 60_000);
-      if (!Number.isNaN(diff) && diff >= 0) return { minutes: diff, at };
-    }
-    return { minutes: minutesUntil(minutesOf(wake.time), nowMinutes(now)), at: null };
-  }, [wake, now]);
+  // Worked out from the plan, as the phone does. The server's last answer may be about a
+  // ring that is over, and clock arithmetic would call a Monday alarm "tonight".
+  const at = wake ? nextRing(wake, now) : null;
+  const until = at ? { at, minutes: Math.round((at.getTime() - now.getTime()) / 60_000) } : null;
 
   const clock = wake ? clockParts(minutesOf(wake.time)) : null;
 
   let distance: string | null = null;
   let spokenDistance: string | null = null;
   if (until) {
-    if (until.minutes >= MINUTES_PER_DAY && until.at) {
+    if (until.minutes >= MINUTES_PER_DAY) {
       distance = longDate(until.at);
       spokenDistance = distance;
     } else {

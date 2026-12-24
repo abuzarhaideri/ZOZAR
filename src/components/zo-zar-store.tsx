@@ -12,7 +12,7 @@ import {
   type NativeAlarmEvent,
 } from '../../modules/zo-zar-exact-alarm';
 
-import { alarmChanges, nextRing, SOUND_TEST_PREFIX } from '@/lib/alarm-schedule';
+import { alarmChanges, nextRing, SOUND_TEST_PREFIX, stillToRingHere } from '@/lib/alarm-schedule';
 import { ApiError, onSessionRejected } from '@/lib/api-client';
 import { minutesOf } from '@/lib/time';
 import {
@@ -313,16 +313,31 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setDeviceSchedule(next);
   }
 
-  /** Alarms follow the phone's clock. After a flight the server has to follow it too, or it
-   * would expect the wake-up at the old zone's 7:00 and report it missed. */
-  async function matchTimezone() {
+  /**
+   * Alarms follow the phone's clock. After a flight the server has to follow it too, or it
+   * would expect the wake-up at the old zone's 7:00 and report it missed.
+   *
+   * False when the server could not be told. Its plans then still describe the old zone, and
+   * are no reason to take an alarm off this phone.
+   */
+  async function matchTimezone(): Promise<boolean> {
     const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (!timezone) return;
+    if (!timezone) return true;
     const moved = plansRef.current.filter((plan) => !plan.isEmpty && plan.timezone !== timezone);
-    if (!moved.length) return;
+    if (!moved.length) return true;
+    const alarms = Platform.OS === 'android' ? await getScheduledAlarms() : [];
     let changed: WakePlan | null = null;
-    for (const plan of moved) changed = await repository.updateWakePlan(plan.id, { timezone }).catch(() => changed);
+    let told = true;
+    for (const plan of moved) {
+      const input = stillToRingHere(plan, alarms) ? { timezone, active: true } : { timezone };
+      try {
+        changed = await repository.updateWakePlan(plan.id, input);
+      } catch {
+        told = false;
+      }
+    }
     if (changed) await plansAfter(changed);
+    return told;
   }
 
   /** A one-time alarm answered on the ringing screen is finished, whether or not the
@@ -420,8 +435,8 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
         applyPlans(mergeWakeData(plans, occurrences));
         setAlarmsKnown(true);
         loadedFor.current = current.userId;
-        await matchTimezone();
-        await matchAlarms(true).catch(() => undefined);
+        const settled = await matchTimezone().catch(() => false);
+        await matchAlarms(settled).catch(() => undefined);
       });
       if (signedInStill()) setHydrationError(null);
     } catch (caught) {
@@ -506,14 +521,17 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     const current = plansRef.current.find((plan) => plan.id === id);
     const active = Boolean(current?.status === 'Active' && input.active !== false);
     if (active) await requireWakePermissions('changing an alarm that is on');
-    // Setting the new time would take the place of the ring that is still to come.
-    if (active && await isSnoozed(id)) throw new Error('This alarm is snoozed. You can change it once it has rung again.');
+    // Setting the new time, or saving it as paused, would take the place of the ring that is
+    // still to come.
+    if (await isSnoozed(id)) throw new Error('This alarm is snoozed. You can change it once it has rung again.');
     const updated = await plansAfter(await repository.updateWakePlan(id, { ...input, active }));
     if (active) await armPlan(updated); else await disarmPlan(id);
     return updated;
   }
 
-  useEffect(() => { if (session) void refresh(); }, [session]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Again, not only once: a load already running was for the session before this one, and
+  // will throw away what it finds.
+  useEffect(() => { if (session) void refreshAgain(); }, [session]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     // Every time the app comes to the front, signed in or not: put back any alarm Android
     // has forgotten, and return to one that is still ringing.

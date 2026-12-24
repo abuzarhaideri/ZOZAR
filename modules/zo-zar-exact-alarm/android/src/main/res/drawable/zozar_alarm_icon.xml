@@ -1,0 +1,14 @@
+<!-- A flat alarm clock for the status bar. The launcher icon is adaptive, which Android 8.0
+     cannot draw there: its system UI crashes, and keeps crashing while the alarm is shown. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M12,5a8,8 0,1 0,0 16a8,8 0,1 0,0 -16M12,9v4l2.5,1.5M5,3L2,6M22,6l-3,-3"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -25,9 +25,13 @@ export default function SignUpScreen() {
   const [error, setError] = useState<string | null>(null);
   const [confirmationSent, setConfirmationSent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const running = useRef(false);
   const [showPassword, setShowPassword] = useState(false);
 
   async function handleSignUp() {
+    // The keyboard's Go key can be pressed again while the button is disabled.
+    if (running.current) return;
+    running.current = true;
     try {
       setError(null);
       setBusy(true);
@@ -40,6 +44,7 @@ export default function SignUpScreen() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to create your account.');
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }

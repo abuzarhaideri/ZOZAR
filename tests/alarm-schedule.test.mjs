@@ -5,7 +5,7 @@ import test from 'node:test';
 
 const load = createRequire(import.meta.url);
 const built = '../node_modules/.cache/zozar-tests';
-const { alarmChanges, isPermissionProblem, nextRing } = load(`${built}/alarm-schedule.js`);
+const { alarmChanges, isPermissionProblem, nextRing, stillToRingHere } = load(`${built}/alarm-schedule.js`);
 const { minutesOf } = load(`${built}/time.js`);
 
 const now = new Date(2026, 0, 7, 22, 0); // a Wednesday evening
@@ -96,4 +96,16 @@ test('offers permissions only for permission problems', () => {
   assert.ok(isPermissionProblem('Android precise-alarm access is not enabled.'));
   assert.ok(!isPermissionProblem('Could not reach ZO-ZAR. Check your connection.'));
   assert.ok(!isPermissionProblem(null));
+});
+
+test('a one-time alarm the server gave up on in another zone still rings here', () => {
+  const once = { scheduleType: 'once', scheduledDate: '2026-01-08', status: 'Paused' };
+  const held = alarm({ recurrence: 'once', localDate: '2026-01-08' });
+  assert.equal(stillToRingHere(plan(once), [held], now), true);
+  // Switched off on this phone, moved elsewhere, already over, or not a one-time alarm.
+  assert.equal(stillToRingHere(plan(once), [], now), false);
+  assert.equal(stillToRingHere(plan(once), [{ ...held, armed: false }], now), false);
+  assert.equal(stillToRingHere(plan({ ...once, scheduledDate: '2026-01-09' }), [held], now), false);
+  assert.equal(stillToRingHere(plan(once), [held], new Date(2026, 0, 8, 7, 1)), false);
+  assert.equal(stillToRingHere(plan({ status: 'Paused' }), [alarm()], now), false);
 });

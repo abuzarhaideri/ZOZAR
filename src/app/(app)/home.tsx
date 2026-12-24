@@ -23,9 +23,6 @@ import {
   displayTime,
   formatMinutes,
   longDate,
-  minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 
@@ -54,9 +51,9 @@ function validDate(iso: string | null | undefined): Date | null {
   return Number.isNaN(value.getTime()) ? null : value;
 }
 
-/** "Tomorrow's wake-up", only when the native occurrence says it is tomorrow. */
+/** "Tomorrow's wake-up", only when that is when this phone rings next. */
 function dialLabel(plan: WakePlan, now: Date) {
-  const next = validDate(plan.occurrenceScheduledFor);
+  const next = nextRing(plan, now);
   if (!next) return 'Next wake-up';
   if (dateKey(next) === dateKey(now)) return 'Today’s wake-up';
   const tomorrow = new Date(now);
@@ -65,20 +62,11 @@ function dialLabel(plan: WakePlan, now: Date) {
   return 'Next wake-up';
 }
 
-/**
- * Minutes until the plan's next ring, as planned rather than measured.
- *
- * Prefers the occurrence the server scheduled, which knows about weekdays and one-off
- * dates. Clock arithmetic is only right for a daily alarm, so a weekly or one-off alarm
- * with no occurrence yet gets no figure rather than a wrong one.
- */
+/** Minutes until the plan's next ring, as planned rather than measured. Worked out from the
+ * plan, as the phone does: the server's last answer may be about a ring that is over. */
 function minutesToRing(plan: WakePlan, now: Date): number | null {
-  const next = validDate(plan.occurrenceScheduledFor);
-  if (next && next.getTime() > now.getTime()) {
-    return Math.round((next.getTime() - now.getTime()) / 60000);
-  }
-  if (plan.scheduleType !== 'daily') return null;
-  return minutesUntil(minutesOf(plan.time), nowMinutes(now));
+  const next = nextRing(plan, now);
+  return next ? Math.round((next.getTime() - now.getTime()) / 60_000) : null;
 }
 
 /** Turning a one-time alarm to an hour already gone today means that hour tomorrow. */
@@ -144,15 +132,11 @@ export default function WakeHomeRoute() {
     if (held) return held;
     const active = real
       .filter((item) => item.status === 'Active')
-      .sort((a, b) => {
-        const left = validDate(a.occurrenceScheduledFor)?.getTime() ?? Number.MAX_SAFE_INTEGER;
-        const right = validDate(b.occurrenceScheduledFor)?.getTime() ?? Number.MAX_SAFE_INTEGER;
-        return left - right;
-      });
+      .sort((a, b) => (nextRing(a, now)?.getTime() ?? Infinity) - (nextRing(b, now)?.getTime() ?? Infinity));
     // With every alarm switched off, feature one of them as off rather than claiming
     // there is no alarm: the switch beside the dial is then one tap from turning it back on.
     return active[0] ?? real[0] ?? null;
-  }, [wakePlans, heldId]);
+  }, [wakePlans, heldId, now]);
 
   const enabled = plan?.status === 'Active';
   const device = plan ? deviceSchedule[plan.id] : undefined;

@@ -54,7 +54,12 @@ export async function materialiseOccurrences(database: Database = getDatabase())
         sql`not exists (
           select 1 from ${schema.wakeOccurrences}
           where ${schema.wakeOccurrences.wakePlanId} = ${schema.wakePlans.id}
-            and ${schema.wakeOccurrences.status} = 'scheduled'
+            and (
+              ${schema.wakeOccurrences.status} = 'scheduled'
+              -- A one-time alarm that was snoozed has one more ring to come. Switching it
+              -- off now would show it as paused while the phone is about to ring.
+              or (${schema.wakePlans.scheduleType} = 'once' and ${schema.wakeOccurrences.status} = 'ringing')
+            )
         )`,
       ),
     )

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { sql } from 'drizzle-orm';
+import { isNull, sql } from 'drizzle-orm';
+import pg from 'pg';
 
 import { createApp } from '@/app';
 import { closeDatabase, getDatabase, schema } from '@/db/client';
@@ -193,6 +194,37 @@ suite('auth routes', () => {
       await agePastGrace();
       expect((await post('/auth/refresh', { refreshToken: first })).status).toBe(401);
       expect((await post('/auth/refresh', { refreshToken: current })).status).toBe(401);
+    });
+
+    it('notices a stolen old token used while the phone is refreshing', async () => {
+      const first = await signUp();
+      const current = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await agePastGrace();
+
+      // The phone's refresh, stopped halfway: its token is spent but not yet committed.
+      const phone = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await phone.connect();
+      try {
+        await phone.query('begin');
+        await phone.query(
+          `with next as (
+             insert into refresh_tokens (user_id, token_hash, family_id, expires_at)
+             select user_id, 'the-phones-next-token', family_id, expires_at from refresh_tokens where token_hash = $1
+             returning id
+           )
+           update refresh_tokens set revoked_at = now(), replaced_by = (select id from next) where token_hash = $1`,
+          [hashRefreshToken(current)],
+        );
+        const thief = post('/auth/refresh', { refreshToken: first });
+        // Long enough for it to be waiting on the row the phone holds.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await phone.query('commit');
+        expect((await thief).status).toBe(401);
+      } finally {
+        await phone.end();
+      }
+      const live = await getDatabase().select().from(schema.refreshTokens).where(isNull(schema.refreshTokens.revokedAt));
+      expect(live).toHaveLength(0);
     });
 
     it('survives two refreshes sent at the same moment', async () => {

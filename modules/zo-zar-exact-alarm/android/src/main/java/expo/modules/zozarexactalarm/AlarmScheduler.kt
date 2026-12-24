@@ -50,6 +50,8 @@ internal object AlarmScheduler {
     disarm(context, alarmId)
     AlarmStore.remove(context, alarmId)
     if (AlarmStore.ringing(context, alarmId) != null) stopRinging(context, alarmId)
+    // Whatever went wrong before this, switching an alarm off must be able to end the sound.
+    else if (AlarmStore.ringing(context).isEmpty()) ZoZarAlarmService.stop(context)
   }
 
   /** Signing out: no alarm, ring or unsent event may outlive the account. */
@@ -121,9 +123,16 @@ internal object AlarmScheduler {
 
   private fun restore(context: Context, alarm: JSONObject, zoneChanged: Boolean) {
     val now = System.currentTimeMillis()
-    val snoozed = alarm.optInt("snoozeCount", 0) >= 1
-    if (zoneChanged && !snoozed && alarm.getLong("triggerAtMillis") > now) {
-      nextTrigger(alarm, now)?.let { alarm.put("triggerAtMillis", it) }
+    val wait = alarm.getLong("triggerAtMillis") - now
+    // A snooze, or a ring about to be repeated after a restart, is minutes away and stays so
+    // whatever the clock now reads. Working it out again would move it to tomorrow. One that
+    // is further off than that was set under a wrong date.
+    val aboutToRing = alarm.has(RING_SCHEDULED_FOR) && wait <= CLOCK_STEP_MS
+    if (zoneChanged && wait > 0 && !aboutToRing) {
+      nextTrigger(alarm, now)?.let {
+        alarm.put("triggerAtMillis", it).put("snoozeCount", 0)
+        alarm.remove(RING_SCHEDULED_FOR)
+      }
     }
     val trigger = alarm.getLong("triggerAtMillis")
     if (trigger > now) { schedule(context, alarm); return }
@@ -229,6 +238,9 @@ internal object AlarmScheduler {
     }
   }
 
+  fun smallIcon(context: Context): Int =
+    context.resources.getIdentifier("zozar_alarm_icon", "drawable", context.packageName).takeIf { it != 0 } ?: context.applicationInfo.icon
+
   private fun notifyMissed(context: Context, alarm: JSONObject) {
     if (alarm.optBoolean("isTest")) return
     val notifications = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -241,7 +253,7 @@ internal object AlarmScheduler {
     val time = android.text.format.DateFormat.getTimeFormat(context).format(due)
     val open = context.packageManager.getLaunchIntentForPackage(context.packageName)
     val builder = NotificationCompat.Builder(context, MISSED_CHANNEL)
-      .setSmallIcon(context.applicationInfo.icon)
+      .setSmallIcon(smallIcon(context))
       .setContentTitle("Your $time alarm did not ring")
       .setContentText("This phone may have been off at the time.")
       .setAutoCancel(true)

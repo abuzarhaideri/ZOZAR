@@ -57,14 +57,18 @@ class ZoZarAlarmService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 
-  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+  /** Under the scheduler's lock, so an alarm cannot be switched off between being found
+   * ringing here and its sound starting. That sound would have nothing left to stop it. */
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = synchronized(AlarmScheduler) { begin(intent, startId) }
+
+  private fun begin(intent: Intent?, startId: Int): Int {
     // Android restarts a killed service with no intent, so fall back to whatever is ringing.
     val ring = intent?.getStringExtra(AlarmScheduler.EXTRA_ALARM_ID)?.let { AlarmStore.ringing(this, it) }
       ?: AlarmStore.ringing(this).lastOrNull()
     val channelId = "zo-zar-native-alarm-v1-${ring?.optString("soundKey", "default") ?: "default"}".replace("_", "-")
     createChannel(channelId)
     val builder = NotificationCompat.Builder(this, channelId)
-      .setSmallIcon(applicationInfo.icon)
+      .setSmallIcon(AlarmScheduler.smallIcon(this))
       .setContentTitle(ring?.optString("title", "ZO-ZAR wake alarm") ?: "ZO-ZAR wake alarm")
       .setCategory(NotificationCompat.CATEGORY_ALARM)
       .setPriority(NotificationCompat.PRIORITY_MAX)

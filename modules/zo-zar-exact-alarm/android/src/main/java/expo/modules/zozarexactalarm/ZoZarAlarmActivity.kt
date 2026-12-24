@@ -85,6 +85,7 @@ class ZoZarAlarmActivity : Activity() {
       return
     }
     finished = false
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     alarm = ring
     showRing()
   }
@@ -203,7 +204,9 @@ class ZoZarAlarmActivity : Activity() {
   @androidx.annotation.RequiresApi(Build.VERSION_CODES.O)
   private fun showUnlock(keyguard: KeyguardManager) {
     fun unlock() = keyguard.requestDismissKeyguard(this, object : KeyguardManager.KeyguardDismissCallback() {
-      override fun onDismissSucceeded() { openConfirmation() }
+      // Another alarm may have gone off while the phone was being unlocked. This screen is
+      // then about that one, and it has not been answered.
+      override fun onDismissSucceeded() { if (finished) openConfirmation() }
     })
     base()
     root.addView(label("Your alarm has stopped.", 28f, colorText).apply { gravity = Gravity.CENTER; setTypeface(typeface, android.graphics.Typeface.BOLD) })

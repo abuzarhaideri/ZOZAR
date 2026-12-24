@@ -93,6 +93,19 @@ function matches(alarm: ArmedAlarm, plan: SchedulablePlan, now: Date) {
   );
 }
 
+/**
+ * Whether the server switched off a one-time alarm that this phone has still to ring.
+ *
+ * After a flight west, 7:00 passes in the zone the server knows hours before it comes
+ * round on this phone. Switching an alarm off here takes it out of Android, so one Android
+ * still holds, unchanged, was not switched off by anyone holding this phone.
+ */
+export function stillToRingHere(plan: SchedulablePlan, alarms: ArmedAlarm[], now = new Date()): boolean {
+  if (plan.status === 'Active' || plan.scheduleType !== 'once' || !nextRing(plan, now)) return false;
+  const held = alarms.find((alarm) => alarm.alarmId === plan.id);
+  return Boolean(held?.armed && matches(held, plan, now));
+}
+
 export type AlarmChanges = {
   /** Plans to hand to Android, because it does not hold them or holds an older version. */
   arm: string[];

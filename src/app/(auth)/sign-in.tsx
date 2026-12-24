@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { Redirect, router } from 'expo-router';
 
@@ -16,9 +16,13 @@ export default function SignInScreen() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const running = useRef(false);
   const [showPassword, setShowPassword] = useState(false);
 
   async function handleSignIn() {
+    // The keyboard's Go key can be pressed again while the button is disabled.
+    if (running.current) return;
+    running.current = true;
     try {
       setError(null);
       setBusy(true);
@@ -26,6 +30,7 @@ export default function SignInScreen() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to sign in. Check your email and password.');
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }

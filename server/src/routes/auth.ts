@@ -347,7 +347,13 @@ async function canRetry(tx: Transaction, tokenId: string, familyId: string): Pro
   if (Date.now() - spent.revokedAt.getTime() < REFRESH_REUSE_GRACE_MS) return true;
   if (family.some((token) => token.usedSince)) return false;
 
-  await tx.update(schema.refreshTokens).set({ revokedAt: new Date() }).where(inArray(schema.refreshTokens.id, live));
+  const retired = await tx
+    .update(schema.refreshTokens)
+    .set({ revokedAt: new Date() })
+    .where(and(inArray(schema.refreshTokens.id, live), isNull(schema.refreshTokens.revokedAt)))
+    .returning({ id: schema.refreshTokens.id });
+  // One was used while this waited for it, so the session has moved on without this copy.
+  if (retired.length < live.length) return false;
   // Starts the grace period again, for a second copy of this same request.
   await tx.update(schema.refreshTokens).set({ revokedAt: new Date() }).where(eq(schema.refreshTokens.id, tokenId));
   return true;

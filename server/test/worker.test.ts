@@ -119,6 +119,9 @@ suite('worker tasks', () => {
     return response.body.wakePlan.id as string;
   }
 
+  /** A date that is still to come whenever this runs. */
+  const tomorrow = () => new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+
   /** Drags the queued occurrence into the past so its grace period has lapsed. */
   async function makeOverdue(planId: string, graceMinutes = 10) {
     await getDatabase()
@@ -160,7 +163,7 @@ suite('worker tasks', () => {
 
     it('deactivates a one-time plan whose moment has passed', async () => {
       // Otherwise it would be reconsidered on every pass, forever.
-      const planId = await createPlan({ scheduleType: 'once', scheduledDate: '2026-12-25' });
+      const planId = await createPlan({ scheduleType: 'once', scheduledDate: tomorrow() });
       await getDatabase()
         .update(schema.wakePlans)
         .set({ scheduledDate: '2020-01-01' })
@@ -173,6 +176,23 @@ suite('worker tasks', () => {
         .from(schema.wakePlans)
         .where(eq(schema.wakePlans.id, planId));
       expect(plan?.isActive).toBe(false);
+    });
+
+    it('leaves a one-time alarm on while its snoozed ring is still to come', async () => {
+      const planId = await createPlan({ scheduleType: 'once', scheduledDate: tomorrow() });
+      await getDatabase().update(schema.wakePlans).set({ scheduledDate: '2020-01-01' }).where(eq(schema.wakePlans.id, planId));
+      const setStatus = (status: 'ringing' | 'missed') =>
+        getDatabase().update(schema.wakeOccurrences).set({ status }).where(eq(schema.wakeOccurrences.wakePlanId, planId));
+      const isActive = async () =>
+        (await getDatabase().select({ on: schema.wakePlans.isActive }).from(schema.wakePlans).where(eq(schema.wakePlans.id, planId)))[0]?.on;
+
+      await setStatus('ringing');
+      await materialiseOccurrences();
+      expect(await isActive()).toBe(true);
+
+      await setStatus('missed');
+      await materialiseOccurrences();
+      expect(await isActive()).toBe(false);
     });
 
     it('is idempotent across runs', async () => {
