@@ -11,7 +11,7 @@ import { getWakePermissionStatus, requestWakePermissionStep, type WakePermission
 type StepId = Exclude<WakePermissionStep, null>;
 
 const permissionSteps: { id: StepId; title: string; detail: string }[] = [
-  { id: 'notifications', title: 'Notifications', detail: 'See wake reminders and trusted-person updates.' },
+  { id: 'notifications', title: 'Notifications', detail: 'See reminders for what you have planned.' },
   { id: 'exact-alarm', title: 'Precise wake alarms', detail: 'Schedule your alarm at the exact minute you choose.' },
   { id: 'do-not-disturb', title: 'Ring through Do Not Disturb', detail: 'Let only the dedicated wake alarm ring when your phone is quiet.' },
 ];

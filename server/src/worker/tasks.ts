@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm'
 
 import { getDatabase, schema, type Database } from '@/db/client';
 import { generateChallenge } from '@/domain/challenge';
-import { ScheduleError, nextOccurrence } from '@/domain/schedule';
+import { SNOOZE_MINUTES, ScheduleError, nextOccurrence } from '@/domain/schedule';
 import { getNotifier, type Notifier } from '@/lib/push';
 import { getStorage } from '@/lib/storage';
 
@@ -18,9 +18,6 @@ import { getStorage } from '@/lib/storage';
 /** Deliberately small. The worker runs often, so a backlog drains over several passes
  * rather than one long invocation holding a connection open. */
 const BATCH = 100;
-
-/** The alarm's one snooze. Matches the native ring screen's "Snooze 5 minutes". */
-const SNOOZE_MINUTES = 5;
 
 export type TaskReport = Record<string, number>;
 
@@ -183,9 +180,10 @@ export async function escalateMissedWakes(database: Database = getDatabase()): P
 
       // Only a still-accepted connection counts. A revoked trusted person must not be
       // messaged, and a pending one never agreed to this.
+      // Nor may a connection the sleeper has no part in, which would alert a stranger.
       if (connection?.status === 'accepted') {
-        trustedUserId =
-          connection.requesterId === occurrence.userId ? connection.recipientId : connection.requesterId;
+        if (connection.requesterId === occurrence.userId) trustedUserId = connection.recipientId;
+        else if (connection.recipientId === occurrence.userId) trustedUserId = connection.requesterId;
       }
     }
 

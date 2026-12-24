@@ -278,6 +278,7 @@ export function SecondaryButton({
 export function HearthRow({
   title,
   detail,
+  whole = false,
   leading,
   trailing,
   onPress,
@@ -293,6 +294,8 @@ export function HearthRow({
 }: {
   title: string;
   detail?: string;
+  /** Never cuts the text short, for a row whose every word matters at any text size. */
+  whole?: boolean;
   leading?: ReactNode;
   trailing?: ReactNode;
   onPress?: () => void;
@@ -320,11 +323,11 @@ export function HearthRow({
     <View style={[styles.hearthRow, last && styles.hearthRowLast]}>
       {leading ? <View style={styles.hearthLeading}>{leading}</View> : null}
       <View style={styles.hearthCopy}>
-        <Text style={[styles.hearthTitle, dimmed && styles.hearthDimmed]} numberOfLines={2}>
+        <Text style={[styles.hearthTitle, dimmed && styles.hearthDimmed]} numberOfLines={whole ? undefined : 2}>
           {title}
         </Text>
         {detail ? (
-          <Text style={styles.hearthDetail} numberOfLines={2}>
+          <Text style={styles.hearthDetail} numberOfLines={whole ? undefined : 2}>
             {detail}
           </Text>
         ) : null}
@@ -691,7 +694,7 @@ function makeUIStyles(theme: Theme) {
     },
     avatar: { width: 32, height: 32, borderRadius: 16, justifyContent: 'center', alignItems: 'center', overflow: 'hidden' },
     avatarImage: { width: '100%', height: '100%' },
-    avatarCharacter: { fontSize: 16, lineHeight: 20 },
+    avatarCharacter: { fontSize: 16, lineHeight: 20, color: theme.accent },
     profileName: { ...Type.caption, flexShrink: 1, color: theme.textSecondary },
     chevron: { color: theme.subtle, fontSize: 16 },
 

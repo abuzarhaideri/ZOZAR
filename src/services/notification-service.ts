@@ -12,8 +12,6 @@ import { cancelAlarm, getScheduledAlarms, scheduleAlarm } from '../../modules/zo
 // alarm behavior changes so an older user-controlled channel cannot win.
 export const WAKE_CHANNEL_ID = 'zo-zar-wake-alarms-v3-zozar';
 export const WAKE_DEFAULT_CHANNEL_ID = 'zo-zar-wake-alarms-v3-default';
-export const GENERAL_CHANNEL_ID = 'zo-zar-general';
-export const TRUSTED_ALERT_CHANNEL_ID = 'zo-zar-trusted-alerts';
 export const COMMITMENT_CHANNEL_ID = 'zo-zar-commitments-v1';
 export const WAKE_SOUND_FILE = 'zo_zar_alarm.wav';
 export const WAKE_DEFAULT_SOUND = 'default';
@@ -117,31 +115,11 @@ export async function configureNotificationChannels(): Promise<void> {
     },
   });
 
-  await Notifications.setNotificationChannelAsync(GENERAL_CHANNEL_ID, {
-    name: 'ZO-ZAR updates',
-    description: 'Chat, voice messages, and non-critical updates.',
-    importance: Notifications.AndroidImportance.DEFAULT,
-    sound: null,
-    bypassDnd: false,
-    enableVibrate: true,
-    vibrationPattern: [0, 150],
-    enableLights: false,
-    lightColor: '#E7BB72',
-    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
-    showBadge: true,
-  });
-
-  await Notifications.setNotificationChannelAsync(TRUSTED_ALERT_CHANNEL_ID, {
-    name: 'ZO-ZAR trusted-person alerts',
-    description: 'Missed-wake alerts from a trusted person connection.',
-    importance: Notifications.AndroidImportance.HIGH,
-    sound: 'default',
-    bypassDnd: false,
-    enableVibrate: true,
-    vibrationPattern: [0, 150, 150, 150],
-    lockscreenVisibility: Notifications.AndroidNotificationVisibility.PRIVATE,
-    showBadge: true,
-  });
+  // Earlier versions listed channels for chat and missed-wake alerts in Android's settings.
+  // Nothing can send either, so they promised something that would never come.
+  for (const unused of ['zo-zar-trusted-alerts', 'zo-zar-general']) {
+    await Notifications.deleteNotificationChannelAsync(unused).catch(() => undefined);
+  }
 
   await Notifications.setNotificationChannelAsync(COMMITMENT_CHANNEL_ID, {
     name: 'ZO-ZAR commitments',

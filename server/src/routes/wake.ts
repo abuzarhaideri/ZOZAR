@@ -3,9 +3,10 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 
 import { getDatabase, schema, type Database } from '@/db/client';
+import { canProtectWith, type Session } from '@/domain/authz';
 import { generateChallenge } from '@/domain/challenge';
 import { ScheduleError, nextOccurrence } from '@/domain/schedule';
-import { badRequest, conflict, parseBody, timezoneSchema, type AppEnv } from '@/lib/http';
+import { badRequest, conflict, enforce, parseBody, timezoneSchema, type AppEnv } from '@/lib/http';
 import { requireOwned, requireSomeFields, session, uuidParam } from '@/lib/resources';
 
 export const wakePlanRoutes = new Hono<AppEnv>();
@@ -195,6 +196,22 @@ function assertSchedulable(input: {
   }
 }
 
+/** Refuses to protect an alarm with a connection that cannot protect it. */
+async function assertCanProtect(database: Database, current: Session, connectionId: string | null | undefined) {
+  if (!connectionId) return;
+  const [connection] = await database
+    .select({
+      requesterId: schema.connections.requesterId,
+      recipientId: schema.connections.recipientId,
+      recipientEmail: schema.connections.recipientEmail,
+      status: schema.connections.status,
+    })
+    .from(schema.connections)
+    .where(eq(schema.connections.id, connectionId))
+    .limit(1);
+  enforce(canProtectWith(current, connection));
+}
+
 async function loadPlan(database: Database, id: string) {
   const [found] = await database.select(PLAN_COLUMNS).from(schema.wakePlans).where(eq(schema.wakePlans.id, id)).limit(1);
   return found;
@@ -244,6 +261,8 @@ wakePlanRoutes.post('/', async (c) => {
   if ((existing?.total ?? 0) >= MAX_WAKE_PLANS) {
     throw conflict(`You can save up to ${MAX_WAKE_PLANS} wake plans.`);
   }
+
+  await assertCanProtect(database, current, body.connectionId);
 
   const [created] = await database
     .insert(schema.wakePlans)
@@ -305,6 +324,8 @@ wakePlanRoutes.patch('/:id', async (c) => {
       timezone: body.timezone ?? existing.timezone,
     });
   }
+
+  await assertCanProtect(database, current, body.connectionId);
 
   const [updated] = await database
     .update(schema.wakePlans)
@@ -500,7 +521,10 @@ wakePlanRoutes.post('/:id/snooze-ring', async (c) => {
     .set({
       // The alarm allows one snooze, so a retried event is the same snooze again.
       snoozeCount: Math.max(occurrence.snoozeCount, 1),
-      ...(!settled && { status: 'ringing' as const, triggeredAt: ring.at }),
+      ...(!settled && { status: 'ringing' as const }),
+      // Kept even for a wake already reported as missed. It moves the time by which they had
+      // to answer, so without it someone who was up in time offline would be shown as late.
+      ...((!settled || occurrence.triggeredAt === null) && { triggeredAt: ring.at }),
       updatedAt: new Date(),
     })
     .where(eq(schema.wakeOccurrences.id, occurrence.id))

@@ -232,7 +232,7 @@ export default function WakeRoute() {
           Your alarms
         </Text>
         <Text style={wake.lede}>
-          Up to three. Each has its own time, its own challenge, and its own person to tell.
+          Up to three. Each has its own time, its own challenge, and its own person to look out for you.
         </Text>
       </View>
 
@@ -257,7 +257,7 @@ export default function WakeRoute() {
           const unprotected = !isProtected(plan);
           const healthy = scheduledState?.status === 'scheduled';
           const parts = clockParts(planMinutes(plan.time));
-          const told = unprotected ? 'Nobody is told if you miss it' : `${plan.protectedBy} is told if you miss it`;
+          const watched = unprotected ? 'Nobody can see if you miss it' : `${plan.protectedBy} can see if you miss it`;
           const status = deviceStatusLabel(plan, scheduledState);
           const last = index === wakePlans.length - 1;
 
@@ -272,7 +272,7 @@ export default function WakeRoute() {
             <View key={plan.id} style={[wake.row, last && wake.rowLast]}>
               <Touchable
                 accessibilityRole="button"
-                accessibilityLabel={`${parts.spoken} alarm, ${plan.repeatLabel}, ${live ? 'on' : 'paused'}. ${told}. ${status}`}
+                accessibilityLabel={`${parts.spoken} alarm, ${plan.repeatLabel}, ${live ? 'on' : 'paused'}. ${watched}. ${status}`}
                 accessibilityHint="Opens this alarm to edit, test or delete it"
                 onPress={() => openEditor(plan)}
                 rippleColor={theme.surfaceStrong}
@@ -283,7 +283,7 @@ export default function WakeRoute() {
                   {parts.period ? <Text style={[wake.period, !live && wake.timePaused]}>{parts.period}</Text> : null}
                 </View>
                 <Text style={wake.detail}>{plan.repeatLabel}</Text>
-                <Text style={wake.detail}>{told}</Text>
+                <Text style={wake.detail}>{watched}</Text>
                 <Text style={[wake.status, live && !healthy && scheduledState ? wake.statusProblem : null]}>
                   {status}
                 </Text>

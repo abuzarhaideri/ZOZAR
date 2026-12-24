@@ -14,7 +14,7 @@ import { clockParts, nowMinutes } from '@/lib/time';
  * The alarm has already stopped by the time this opens, and the phone has already recorded
  * the answer (ZoZarAlarmActivity.kt), so this never depends on the network and never asks
  * the questions again. The one thing it adds is whether the answer has been sent, because
- * until it has, a trusted person may still be told.
+ * until it has, a trusted person may still see the alarm as missed.
  *
  * `id` is the alarm's plan id and `at` the moment it was answered, in milliseconds.
  */

@@ -14,6 +14,7 @@ import {
 
 import { alarmChanges, nextRing, SOUND_TEST_PREFIX, stillToRingHere } from '@/lib/alarm-schedule';
 import { ApiError, onSessionRejected } from '@/lib/api-client';
+import type { MissedWake } from '@/lib/missed-wakes';
 import { minutesOf } from '@/lib/time';
 import {
   cancelCommitmentReminder,
@@ -43,6 +44,7 @@ import {
   type UiDifficulty,
   type ZOZARRepository,
   isServerBacked,
+  UNPROTECTED_LABEL,
 } from './zo-zar-repository';
 
 export type Difficulty = UiDifficulty;
@@ -68,7 +70,13 @@ type AppStore = {
   wakeOccurrences: RepositoryWakeOccurrence[];
   deviceSchedule: Record<string, DeviceScheduleState>;
   members: CircleMember[];
+  /** Alarms of people this person looks out for that went unanswered in the last day. */
+  missedWakes: MissedWake[];
+  /** The last look for missed wakes failed, so an empty list may not mean nobody missed one. */
+  missedWakesUnknown: boolean;
   messages: ChatMessage[];
+  /** Whose conversation `messages` is. Null until one has loaded. */
+  messagesOf: string | null;
   chatRetention: ChatRetention;
   hydrationError: string | null;
   isHydrating: boolean;
@@ -86,8 +94,9 @@ type AppStore = {
   addMember: (email: string) => Promise<void>;
   respondToInvitation: (id: string, accept: boolean) => Promise<void>;
   removeMember: (id: string) => Promise<void>;
+  /** Asks who is in the circle and who has missed an alarm. */
+  refreshCircle: () => Promise<void>;
   loadMessages: (threadOrMemberId: string) => Promise<void>;
-  subscribeMessages: (threadOrMemberId: string, onChange: () => void) => Promise<() => void>;
   setChatRetention: (threadOrMemberId: string, retention: ChatRetention) => Promise<void>;
   addMessage: (threadOrMemberId: string, body: string) => Promise<void>;
   addVoiceMessage: (threadOrMemberId: string, artifact: VoiceNoteArtifact) => Promise<void>;
@@ -160,6 +169,25 @@ function mergeWakeData(plans: WakePlan[], occurrences: RepositoryWakeOccurrence[
   });
 }
 
+/**
+ * Names who protects each alarm, going by who is in the circle now.
+ *
+ * The plan alone cannot say: the person may have left since it was loaded, and an alarm
+ * must never look protected by someone who will not see it.
+ */
+function withProtection(plans: WakePlan[], members: CircleMember[]): WakePlan[] {
+  return plans.map((plan) => {
+    if (!plan.circleId) return plan;
+    const person = members.find((member) => (member.circleId ?? member.id) === plan.circleId && member.status === 'Accepted');
+    return person ? { ...plan, protectedBy: person.name } : { ...plan, circleId: null, protectedBy: UNPROTECTED_LABEL };
+  });
+}
+
+/** Messages never change once sent, so the same ends and count mean the same list. */
+function sameMessages(a: ChatMessage[], b: ChatMessage[]) {
+  return a.length === b.length && a[0]?.id === b[0]?.id && a.at(-1)?.id === b.at(-1)?.id;
+}
+
 export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const repository = useMemo(createZOZARRepository, []);
   const [session, setSession] = useState<RepositorySession | null>(null);
@@ -173,7 +201,10 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const [wakeOccurrences, setWakeOccurrences] = useState<RepositoryWakeOccurrence[]>([]);
   const [deviceSchedule, setDeviceSchedule] = useState<Record<string, DeviceScheduleState>>({});
   const [members, setMembers] = useState<CircleMember[]>([]);
+  const [missedWakes, setMissedWakes] = useState<MissedWake[]>([]);
+  const [missedWakesUnknown, setMissedWakesUnknown] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesOf, setMessagesOf] = useState<string | null>(null);
   const [chatRetention, setChatRetentionState] = useState<ChatRetention>('30d');
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [isHydrating, setIsHydrating] = useState(false);
@@ -185,6 +216,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
    */
   const sessionRef = useRef<RepositorySession | null>(null);
   const plansRef = useRef<WakePlan[]>([]);
+  const membersRef = useRef<CircleMember[]>([]);
   const loadedFor = useRef<string | null>(null);
   const remindersSet = useRef(new Map<string, string>());
   const alarmQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -192,6 +224,14 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const refreshing = useRef<Promise<void> | null>(null);
   const syncing = useRef<Promise<boolean> | null>(null);
   const restoring = useRef<Promise<void> | null>(null);
+  /** Reads of the circle started, the newest one shown, and changes made to it. */
+  const circleReads = useRef(0);
+  const circleShown = useRef(0);
+  const circleChanges = useRef(0);
+  /** The conversation asked for, the one whose messages are held, and a count of changes. */
+  const openChat = useRef<string | null>(null);
+  const loadedChat = useRef<string | null>(null);
+  const chatTurn = useRef(0);
 
   function applySession(next: RepositorySession | null) {
     sessionRef.current = next;
@@ -203,10 +243,91 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setWakePlans(next);
   }
 
+  function applyMembers(next: CircleMember[]) {
+    // Someone who has left is taken off their alarms here, as the server does. If they come
+    // back it is by agreeing again, and the alarms have to be linked to them again too.
+    const stays = new Set(next.filter((member) => member.status === 'Accepted').map((member) => member.circleId ?? member.id));
+    const left = membersRef.current
+      .filter((member) => member.status === 'Accepted')
+      .map((member) => member.circleId ?? member.id)
+      .filter((id) => !stays.has(id));
+    if (plansRef.current.some((plan) => plan.circleId && left.includes(plan.circleId))) {
+      applyPlans(plansRef.current.map((plan) => (plan.circleId && left.includes(plan.circleId) ? { ...plan, circleId: null, protectedBy: UNPROTECTED_LABEL } : plan)));
+    }
+    membersRef.current = next;
+    setMembers(next);
+  }
+
+  /**
+   * Reads the circle and the missed wakes.
+   *
+   * The two are separate questions: failing to learn about missed wakes must not hold back
+   * who is in the circle, or stop the alarms from loading. It must not pass for "nobody
+   * missed one" either, so `missedWakesUnknown` says when the last look failed.
+   */
+  async function readCircle(): Promise<void> {
+    const current = sessionRef.current;
+    if (!current) return;
+    circleReads.current += 1;
+    const read = circleReads.current;
+    const changesBefore = circleChanges.current;
+    // Dropped only when something newer is already on screen: a later look may yet fail.
+    const outdated = () => sessionRef.current !== current || circleShown.current > read || circleChanges.current !== changesBefore;
+    try {
+      const [nextMembers, missed] = await Promise.all([
+        repository.listCircleMembers(),
+        repository.listMissedWakes().catch(() => null),
+      ]);
+      if (outdated()) return;
+      circleShown.current = read;
+      applyMembers(nextMembers);
+      if (missed) setMissedWakes(missed);
+      setMissedWakesUnknown(!missed);
+    } catch (caught) {
+      if (!outdated()) setMissedWakesUnknown(true);
+      throw caught;
+    }
+  }
+
+  /** Changes the circle, then reads it again. The change counts even if the reading fails:
+   * reporting it as failed would invite the person to do it twice. */
+  async function changeCircle(change: () => Promise<void>, left?: string) {
+    circleChanges.current += 1;
+    await change();
+    circleChanges.current += 1;
+    if (left) {
+      applyMembers(membersRef.current.filter((member) => member.id !== left));
+      setMissedWakes((items) => items.filter((item) => item.memberId !== left));
+    }
+    await readCircle().catch(() => undefined);
+  }
+
+  /** Shows a conversation, unless another was opened or something was sent while this was
+   * on its way. Both would put the wrong messages on screen; the next look has them right. */
+  async function loadMessages(id: string) {
+    openChat.current = id;
+    const turn = chatTurn.current;
+    const next = await repository.loadConversation(id);
+    if (openChat.current !== id || chatTurn.current !== turn) return;
+    setMessages((shown) => (sameMessages(shown, next.messages) ? shown : next.messages));
+    loadedChat.current = id;
+    setMessagesOf(id);
+    setChatRetentionState(next.retention);
+  }
+
+  async function changeChat<T>(change: () => Promise<T>): Promise<T> {
+    chatTurn.current += 1;
+    try {
+      return await change();
+    } finally {
+      chatTurn.current += 1;
+    }
+  }
+
   function applyData(next: OfflineData) {
     setCommitments(next.commitments);
     setWakeOccurrences(next.wakeOccurrences);
-    setMembers(next.members);
+    applyMembers(next.members);
     applyPlans(mergeWakeData(next.wakePlans, next.wakeOccurrences));
     setAlarmsKnown(true);
   }
@@ -219,8 +340,14 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setCommitments([]);
     setWakeOccurrences([]);
     setDeviceSchedule({});
+    membersRef.current = [];
     setMembers([]);
+    setMissedWakes([]);
+    setMissedWakesUnknown(false);
+    openChat.current = null;
+    loadedChat.current = null;
     setMessages([]);
+    setMessagesOf(null);
     setHydrationError(null);
     setIsHydrating(false);
     setAlarmsKnown(false);
@@ -416,14 +543,9 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
 
       await syncWakeEvents();
       const changesBefore = alarmChangesMade.current;
-      const [nextCommitments, nextMembers, wake] = await Promise.all([
-        repository.listCommitments(),
-        repository.listCircleMembers(),
-        fetchWakePlans(),
-      ]);
+      const [nextCommitments, wake] = await Promise.all([repository.listCommitments(), fetchWakePlans(), readCircle()]);
       if (!signedInStill()) return;
       setCommitments(nextCommitments);
-      setMembers(nextMembers);
       void cancelOtherCommitmentReminders(new Set(nextCommitments.map((item) => item.id))).catch(() => undefined);
       setReminders(nextCommitments);
       await oneAtATime(async () => {
@@ -578,6 +700,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       .then((complete) => setPermissionsSetupComplete(complete))
       .finally(() => setSetupHydrated(true));
   }, []);
+  const protectedPlans = useMemo(() => withProtection(wakePlans, members), [members, wakePlans]);
   const value = useMemo<AppStore>(() => ({
     repository,
     integrationMode: repository.mode,
@@ -588,11 +711,14 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     userName,
     profilePhotoUri,
     commitments,
-    wakePlans,
+    wakePlans: protectedPlans,
     wakeOccurrences,
     deviceSchedule,
     members,
+    missedWakes,
+    missedWakesUnknown,
     messages,
+    messagesOf,
     chatRetention,
     hydrationError,
     isHydrating,
@@ -650,14 +776,29 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       remindersSet.current.delete(id);
       await cancelCommitmentReminder(id);
     },
-    addMember: async (email) => { await repository.inviteCircleMember(email); setMembers(await repository.listCircleMembers()); },
-    respondToInvitation: async (id, accept) => { await repository.respondToCircleInvitation(id, accept); setMembers(await repository.listCircleMembers()); },
-    removeMember: async (id) => { await repository.removeCircleMember(id); setMembers(await repository.listCircleMembers()); },
-    loadMessages: async (threadOrMemberId) => { const [nextMessages, retention] = await Promise.all([repository.listMessages(threadOrMemberId), repository.getChatRetention(threadOrMemberId)]); setMessages(nextMessages); setChatRetentionState(retention); },
-    subscribeMessages: (threadOrMemberId, onChange) => repository.subscribeMessages(threadOrMemberId, onChange),
-    setChatRetention: async (threadOrMemberId, retention) => { await repository.setChatRetention(threadOrMemberId, retention); setChatRetentionState(retention); setMessages(await repository.listMessages(threadOrMemberId)); },
-    addMessage: async (threadOrMemberId, body) => { const message = await repository.sendMessage(threadOrMemberId, body); if (message) setMessages((items) => [...items, message]); },
-    addVoiceMessage: async (threadOrMemberId, artifact) => { await repository.sendVoiceNote(threadOrMemberId, artifact); if (isServerBacked(repository.mode)) setMessages(await repository.listMessages(threadOrMemberId)); else setMessages((items) => [...items, { id: `local-voice-${Date.now()}`, body: `Voice note, 0:${String(artifact.durationSeconds).padStart(2, '0')}`, timestamp: 'Now', author: 'me', kind: 'voice' }]); },
+    addMember: (email) => changeCircle(() => repository.inviteCircleMember(email)),
+    respondToInvitation: (id, accept) => changeCircle(() => repository.respondToCircleInvitation(id, accept), accept ? undefined : id),
+    removeMember: (id) => changeCircle(() => repository.removeCircleMember(id), id),
+    refreshCircle: readCircle,
+    loadMessages,
+    setChatRetention: async (id, retention) => {
+      await changeChat(() => repository.setChatRetention(id, retention));
+      // Another conversation may have been opened while that was on its way.
+      if (openChat.current !== id) return;
+      setChatRetentionState(retention);
+      await loadMessages(id).catch(() => undefined);
+    },
+    addMessage: async (id, body) => {
+      const message = await changeChat(() => repository.sendMessage(id, body));
+      // A look at the conversation while this was on its way may already have brought it.
+      if (message && loadedChat.current === id) setMessages((items) => (items.some((item) => item.id === message.id) ? items : [...items, message]));
+    },
+    addVoiceMessage: async (id, artifact) => {
+      await changeChat(() => repository.sendVoiceNote(id, artifact));
+      if (openChat.current !== id) return;
+      if (isServerBacked(repository.mode)) await loadMessages(id).catch(() => undefined);
+      else setMessages((items) => [...items, { id: `local-voice-${Date.now()}`, body: `Voice note, 0:${String(artifact.durationSeconds).padStart(2, '0')}`, timestamp: 'Now', author: 'me', kind: 'voice' }]);
+    },
     syncWakeEvents,
     updateWakePlan: (id, input) => changeAlarm(() => changePlan(id, input)),
     saveWakePlan: (input) => changeAlarm(async () => {
@@ -700,7 +841,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     retryHydration: refreshAgain,
     // The functions above read refs, not captured state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [alarmsKnown, chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, wakePlans]);
+  }), [alarmsKnown, chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, messagesOf, missedWakes, missedWakesUnknown, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, protectedPlans]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

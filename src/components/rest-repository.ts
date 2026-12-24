@@ -5,7 +5,6 @@ import {
   apiRequest,
   clearSession,
   isApiConfigured,
-  peekAccessToken,
   readStoredRefreshToken,
   readStoredUser,
   refreshSession,
@@ -13,6 +12,7 @@ import {
   type AuthSession,
   type StoredUser,
 } from '@/lib/api-client';
+import type { MissedWake } from '@/lib/missed-wakes';
 import type { PushTokenRegistration } from '@/services/push-token-service';
 import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
 import type { WakeSoundKey } from '@/types/domain';
@@ -21,6 +21,7 @@ import type {
   RepositoryChatMessage,
   RepositoryCircleMember,
   RepositoryCommitment,
+  RepositoryConversation,
   RepositorySession,
   RepositoryWakeOccurrence,
   RepositoryWakePlan,
@@ -84,6 +85,15 @@ type ServerConnection = {
   status: 'pending' | 'accepted' | 'declined' | 'revoked';
   relationship: 'incoming' | 'outgoing';
   threadId: string | null;
+};
+
+type ServerMissedWake = {
+  id: string;
+  connectionId: string;
+  sleeperName: string;
+  scheduledFor: string;
+  confirmedAt: string | null;
+  answeredInTime: boolean;
 };
 
 type ServerMessage = {
@@ -468,12 +478,17 @@ export class RestRepository implements ZOZARRepository {
           id: connection.id,
           name,
           initials: initialsOf(name),
-          detail: connection.status === 'accepted' ? email : outgoing ? 'Invitation sent' : 'Wants to protect your wake',
+          detail: connection.status === 'accepted' ? email : outgoing ? 'Has not accepted yet' : 'Asked you to look out for them',
           status: connection.status === 'accepted' ? ('Accepted' as const) : ('Pending' as const),
           relationship: connection.relationship,
           circleId: connection.id,
         };
       });
+  }
+
+  async listMissedWakes(): Promise<MissedWake[]> {
+    const { missedWakes } = await apiRequest<{ missedWakes: ServerMissedWake[] }>('/v1/missed-wakes');
+    return missedWakes.map(({ connectionId, sleeperName, ...wake }) => ({ ...wake, memberId: connectionId, name: sleeperName }));
   }
 
   async inviteCircleMember(email: string): Promise<void> {
@@ -506,13 +521,12 @@ export class RestRepository implements ZOZARRepository {
     return id;
   }
 
-  async listMessages(threadId: string): Promise<RepositoryChatMessage[]> {
+  async loadConversation(threadId: string): Promise<RepositoryConversation> {
     const resolved = await this.resolveThread(threadId);
-    const { messages } = await apiRequest<{ messages: ServerMessage[] }>(
+    const { messages, retention } = await apiRequest<{ messages: ServerMessage[]; retention: ChatRetention }>(
       `/v1/chat/threads/${resolved}/messages`,
     );
-
-    return Promise.all(messages.map((message) => this.mapMessage(message)));
+    return { messages: await Promise.all(messages.map((message) => this.mapMessage(message))), retention };
   }
 
   private async mapMessage(message: ServerMessage): Promise<RepositoryChatMessage> {
@@ -541,72 +555,12 @@ export class RestRepository implements ZOZARRepository {
     };
   }
 
-  async getChatRetention(threadId: string): Promise<ChatRetention> {
-    const resolved = await this.resolveThread(threadId);
-    const { thread } = await apiRequest<{ thread: { retention: ChatRetention } }>(
-      `/v1/chat/threads/${resolved}`,
-    );
-    return thread.retention;
-  }
-
   async setChatRetention(threadId: string, retention: ChatRetention): Promise<void> {
     const resolved = await this.resolveThread(threadId);
     await apiRequest(`/v1/chat/threads/${resolved}`, {
       method: 'PATCH',
       body: JSON.stringify({ retention }),
     });
-  }
-
-  /**
-   * Watches a conversation over the WebSocket API.
-   *
-   * The callback is a change signal, not a payload: it tells the store to refetch rather
-   * than handing it a message to splice in. That keeps one code path building the message
-   * list, so a realtime event and a cold load cannot disagree about what the conversation
-   * contains.
-   *
-   * Falls back to doing nothing when no WebSocket URL is configured. Realtime is an
-   * enhancement here; the chat still works by fetching.
-   */
-  async subscribeMessages(threadId: string, onChange: () => void): Promise<() => void> {
-    const wsBase = process.env.EXPO_PUBLIC_WS_URL?.trim();
-    if (!wsBase) return () => undefined;
-
-    const resolved = await this.resolveThread(threadId);
-    // The socket authenticates with an access token in the query string, since a
-    // WebSocket handshake cannot carry an Authorization header. A request is made first so
-    // the token in hand is fresh rather than one about to expire mid-connection.
-    await apiRequest(`/v1/chat/threads/${resolved}`);
-    const token = peekAccessToken();
-    if (!token) return () => undefined;
-
-    let socket: WebSocket | null = new WebSocket(`${wsBase}?token=${encodeURIComponent(token)}`);
-    let closed = false;
-
-    socket.onopen = () => {
-      socket?.send(JSON.stringify({ action: 'subscribe', threadId: resolved }));
-    };
-
-    socket.onmessage = (event) => {
-      try {
-        const parsed = JSON.parse(String(event.data)) as { type?: string; threadId?: string };
-        if (parsed.type === 'message.created' && parsed.threadId === resolved) onChange();
-      } catch {
-        // A frame we cannot parse is not worth failing the subscription over.
-      }
-    };
-
-    socket.onerror = () => {
-      // Swallowed deliberately: a dropped socket must not surface as a chat error, and
-      // the next fetch will catch the client up.
-    };
-
-    return () => {
-      if (closed) return;
-      closed = true;
-      socket?.close();
-      socket = null;
-    };
   }
 
   async sendMessage(threadId: string, body: string): Promise<RepositoryChatMessage | null> {

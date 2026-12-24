@@ -207,7 +207,8 @@ export function AlarmEditor({
   const [practising, setPractising] = useState<UiDifficulty | null>(null);
   const previewUnavailable = Platform.OS === 'web';
   const trustedMembers = useMemo(() => members.filter((member) => member.status === 'Accepted'), [members]);
-  const pendingMembers = useMemo(() => members.filter((member) => member.status === 'Pending'), [members]);
+  // Only people this person asked. An invitation from someone else is waiting on them instead.
+  const pendingMembers = useMemo(() => members.filter((member) => member.status === 'Pending' && member.relationship === 'outgoing'), [members]);
   const set = <K extends keyof AlarmEditorValue>(key: K, next: AlarmEditorValue[K]) => setValue((current) => ({ ...current, [key]: next }));
 
   const initialKey = useRef(valueKey(initialValue)).current;
@@ -385,7 +386,7 @@ export function AlarmEditor({
         {sectionRow(
           'person',
           'Trusted person',
-          trustedMember ? `${trustedMember.name} is told if you miss it` : 'Nobody is told if you miss it',
+          trustedMember ? `${trustedMember.name} can see if you miss it` : 'Nobody can see if you miss it',
           trustedMember ? <RowMark letter={trustedMember.initials || trustedMember.name.charAt(0).toUpperCase()} /> : <RowMark icon={Icons.users} />,
         )}
         {open === 'person' ? (
@@ -402,7 +403,7 @@ export function AlarmEditor({
               <ChoiceRow
                 key={member.id}
                 label={member.name}
-                detail={`Gets a missed-wake alert after ${value.graceMinutes} minutes.`}
+                detail={`Sees it in ZO-ZAR if you have not answered after ${value.graceMinutes} minutes. They get no notification.`}
                 selected={value.trustedMemberId === member.id}
                 onPress={() => set('trustedMemberId', member.id)}
                 styles={styles}
@@ -412,7 +413,7 @@ export function AlarmEditor({
             {pendingMembers.length > 0 ? (
               <Text style={styles.panelNote}>
                 {pendingMembers.length === 1
-                  ? `${pendingMembers[0].name} has not accepted yet, so they cannot be told about this alarm.`
+                  ? `${pendingMembers[0].name} has not accepted yet, so they cannot see this alarm.`
                   : `${pendingMembers.length} invitations have not been accepted yet. People appear here once they accept.`}
               </Text>
             ) : null}
@@ -428,7 +429,7 @@ export function AlarmEditor({
           'grace',
           'Grace period',
           trustedMember
-            ? `${value.graceMinutes} minutes before ${trustedMember.name} is told`
+            ? `${value.graceMinutes} minutes before ${trustedMember.name} can see it`
             : `${value.graceMinutes} minutes to confirm you are up`,
           <RowMark icon={Icons.clock} />,
         )}

@@ -13,6 +13,7 @@ import { deviceRoutes } from '@/routes/devices';
 import { profileRoutes } from '@/routes/profile';
 import { uploadRoutes } from '@/routes/uploads';
 import { connectionRoutes } from '@/routes/connections';
+import { missedWakeRoutes } from '@/routes/missed-wakes';
 import { wakeOccurrenceRoutes, wakePlanRoutes } from '@/routes/wake';
 import { unauthorized, type AppEnv } from '@/lib/http';
 
@@ -84,6 +85,7 @@ export function createApp() {
   app.route('/v1/wake-plans', wakePlanRoutes);
   app.route('/v1/wake-occurrences', wakeOccurrenceRoutes);
   app.route('/v1/connections', connectionRoutes);
+  app.route('/v1/missed-wakes', missedWakeRoutes);
   app.route('/v1/chat', chatRoutes);
   app.route('/v1/device-tokens', deviceRoutes);
   app.route('/v1/profile', profileRoutes);

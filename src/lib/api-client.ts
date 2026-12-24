@@ -155,18 +155,6 @@ export async function clearSession(): Promise<void> {
   ]);
 }
 
-/**
- * Reads the current access token.
- *
- * Exists solely for the WebSocket handshake, which cannot send an Authorization header and
- * must put the token in the query string. Nothing else should use this: HTTP callers go
- * through `apiRequest`, which handles renewal. Returns null when no live token is held, so
- * a caller cannot open a socket with a stale credential.
- */
-export function peekAccessToken(): string | null {
-  return hasLiveAccessToken() ? accessToken : null;
-}
-
 export function hasLiveAccessToken(): boolean {
   return accessToken !== null && Date.now() < accessTokenExpiresAt - RENEW_SKEW_SECONDS * 1000;
 }
@@ -281,7 +269,7 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
     exchange(path, { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: `Bearer ${token}` } });
 
   const startedIn = sessionNumber;
-  const live = peekAccessToken();
+  const live = hasLiveAccessToken() ? accessToken : null;
   let response = await send(live ?? (await refreshSession()).accessToken);
 
   if (response.status === 401) {

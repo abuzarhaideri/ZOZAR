@@ -4,6 +4,7 @@ import { Platform } from 'react-native';
 import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
 import type { PushTokenRegistration } from '@/services/push-token-service';
 import { nextRing } from '@/lib/alarm-schedule';
+import type { MissedWake } from '@/lib/missed-wakes';
 import { isApiConfigured } from '@/lib/api-client';
 import { createRestRepository } from './rest-repository';
 import type {
@@ -20,7 +21,7 @@ export type UiDifficulty = 'Easy' | 'Medium' | 'Hard';
 export type RepositorySession = { userId: string; email?: string; displayName?: string; profilePhotoUri?: string };
 export type RepositoryAuthResult = { session: RepositorySession | null; requiresEmailConfirmation: boolean };
 /**
- * The label a plan carries when nobody will be told, and the only way to test for it.
+ * The label a plan carries when nobody can see it missed, and the only way to test for it.
  *
  * Screens used to compare `protectedBy` against this literal string. Rewording the
  * label would then have made the ringing screen claim someone would be told when nobody
@@ -90,6 +91,7 @@ export type RepositoryCircleMember = {
   circleId?: string;
 };
 export type ChatRetention = '7d' | '30d';
+export type RepositoryConversation = { messages: RepositoryChatMessage[]; retention: ChatRetention };
 export type RepositoryChatMessage = { id: string; body: string; timestamp: string; author: 'me' | 'them'; kind?: 'text' | 'voice' | 'system'; voiceUri?: string; expiresAt?: string };
 
 export type ZOZARRepository = {
@@ -120,10 +122,10 @@ export type ZOZARRepository = {
   inviteCircleMember: (email: string) => Promise<void>;
   respondToCircleInvitation: (id: string, accept: boolean) => Promise<void>;
   removeCircleMember: (id: string) => Promise<void>;
-  listMessages: (threadId: string) => Promise<RepositoryChatMessage[]>;
-  getChatRetention: (threadId: string) => Promise<ChatRetention>;
+  /** Alarms this person was asked to look out for that went unanswered in the last day. */
+  listMissedWakes: () => Promise<MissedWake[]>;
+  loadConversation: (threadId: string) => Promise<RepositoryConversation>;
   setChatRetention: (threadId: string, retention: ChatRetention) => Promise<void>;
-  subscribeMessages: (threadId: string, onChange: () => void) => Promise<() => void>;
   sendMessage: (threadId: string, body: string) => Promise<RepositoryChatMessage | null>;
   sendVoiceNote: (threadId: string, artifact: VoiceNoteArtifact) => Promise<void>;
   upsertDeviceToken: (registration: PushTokenRegistration) => Promise<void>;
@@ -656,13 +658,12 @@ function localRepository(): ZOZARRepository {
         : members.filter((member) => member.id !== id);
     }),
     removeCircleMember: write((id: string) => { members = members.filter((member) => member.id !== id); }),
-    listMessages: read(() => messages),
-    getChatRetention: read(() => chatRetention),
+    listMissedWakes: read(() => []),
+    loadConversation: read(() => ({ messages, retention: chatRetention })),
     setChatRetention: write((_threadId: string, retention: ChatRetention) => {
       chatRetention = retention;
       messages = [...messages, { id: `local-system-${Date.now()}`, body: `Messages now disappear after ${retention === '7d' ? '1 week' : '1 month'}.`, timestamp: 'Now', author: 'me', kind: 'system' }];
     }),
-    subscribeMessages: async () => () => undefined,
     sendMessage: write((_threadId: string, body: string) => { const message = { id: `local-message-${Date.now()}`, body, timestamp: 'Now', author: 'me' as const }; messages = [...messages, message]; return message; }),
     sendVoiceNote: async () => undefined,
     upsertDeviceToken: async () => undefined,

@@ -57,13 +57,12 @@ export default function WelcomeRoute() {
     [wakePlans],
   );
 
-  // The server notifies only the person whose connection is attached to this alarm, so
+  // Only the person whose connection is attached to this alarm can see it missed, so
   // that is the only person this screen may name as protection. Anyone else accepted is
   // in the circle but not on this alarm.
-  const linked = wake?.circleId ? members.find((member) => member.circleId === wake.circleId) : undefined;
-  const accepted = linked?.status === 'Accepted' ? linked : undefined;
-  const pending = linked?.status === 'Pending' ? linked : undefined;
+  const accepted = wake?.circleId ? members.find((member) => member.circleId === wake.circleId) : undefined;
   const someoneAccepted = members.find((member) => member.status === 'Accepted');
+  const pending = someoneAccepted ? undefined : members.find((member) => member.status === 'Pending' && member.relationship === 'outgoing');
 
   const now = new Date();
   const greeting = firstName ? `${greetingFor[dayPart(now.getHours())]}, ${firstName}.` : `${greetingFor[dayPart(now.getHours())]}.`;
@@ -95,12 +94,12 @@ export default function WelcomeRoute() {
 
   const first = (name: string) => name.trim().split(/\s+/)[0];
   const promise = accepted
-    ? `${first(accepted.name)} hears about it if you sleep through.`
+    ? `${first(accepted.name)} can see in ZO-ZAR if you sleep through.`
     : pending
-      ? `Your invitation to ${first(pending.name)} is still waiting. Nobody is notified yet.`
+      ? `Your invitation to ${first(pending.name)} is still waiting. Nobody can see if you sleep through yet.`
       : wake && someoneAccepted
-        ? `Nobody is notified if you sleep through this alarm yet. You can add ${first(someoneAccepted.name)} to it from Wake.`
-        : 'Nobody is notified if you sleep through yet.';
+        ? `Nobody can see if you sleep through this alarm yet. You can add ${first(someoneAccepted.name)} to it from Wake.`
+        : 'Nobody can see if you sleep through yet.';
 
   if (sessionHydrated && !session) return <Redirect href={'/sign-in' as never} />;
 

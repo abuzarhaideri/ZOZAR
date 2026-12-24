@@ -4,6 +4,7 @@ import { StyleSheet, Switch, Text, View } from 'react-native';
 
 import { HearthDial } from '@/components/hearth-dial';
 import { Touchable, announce, webActiveThumb } from '@/components/motion';
+import { MissedWakeRows } from '@/components/missed-wake-rows';
 import { useZOZARStore, type Commitment, type WakePlan } from '@/components/zo-zar-store';
 import {
   BrandBar,
@@ -164,14 +165,13 @@ export default function WakeHomeRoute() {
   }, [commitments, now]);
 
   /**
-   * Who hears about a missed alarm. Only a person whose accepted connection is the one
+   * Who can see a missed alarm. Only a person whose accepted connection is the one
    * attached to this plan counts; an accepted person on a different alarm, or an
    * invitation still pending, is shown as exactly that.
    */
-  const linked = plan?.circleId ? members.find((member) => member.circleId === plan.circleId) : undefined;
-  const watcher = linked?.status === 'Accepted' ? linked : undefined;
-  const pendingWatcher = linked?.status === 'Pending' ? linked : undefined;
+  const watcher = plan?.circleId ? members.find((member) => member.circleId === plan.circleId) : undefined;
   const someoneAccepted = members.find((member) => member.status === 'Accepted');
+  const pendingWatcher = someoneAccepted ? undefined : members.find((member) => member.status === 'Pending' && member.relationship === 'outgoing');
 
   const firstName = (userName || '').trim().split(/\s+/)[0];
   const part = dayPart(now.getHours());
@@ -266,6 +266,8 @@ export default function WakeHomeRoute() {
           <Text style={local.noticeDetail}>{hydrationError} {isHydrating ? 'Trying again…' : 'Tap to try again.'}</Text>
         </Touchable>
       ) : null}
+
+      <MissedWakeRows unansweredOnly />
 
       <View style={local.dial}>
         <HearthDial
@@ -375,7 +377,7 @@ export default function WakeHomeRoute() {
         {watcher ? (
           <HearthRow
             title={watcher.name}
-            detail="Hears about it if you sleep through"
+            detail="Can see in ZO-ZAR if you sleep through"
             leading={<RowMark letter={watcher.name.charAt(0).toLocaleUpperCase()} />}
             onPress={() => router.push(`/chat/${watcher.id}` as never)}
             accessibilityHint={`Opens your conversation with ${watcher.name}`}
@@ -383,7 +385,7 @@ export default function WakeHomeRoute() {
           />
         ) : pendingWatcher ? (
           <HearthRow
-            title="Nobody is watching this alarm yet"
+            title={plan ? 'Nobody is watching this alarm yet' : 'No trusted person yet'}
             detail={`${pendingWatcher.name} hasn’t accepted your invitation`}
             leading={<RowMark letter={pendingWatcher.name.charAt(0).toLocaleUpperCase()} />}
             onPress={() => router.push('/people' as never)}
@@ -393,7 +395,7 @@ export default function WakeHomeRoute() {
         ) : plan && someoneAccepted ? (
           <HearthRow
             title="Nobody is watching this alarm yet"
-            detail={`Choose ${someoneAccepted.name} in the alarm to have them told`}
+            detail={`Choose ${someoneAccepted.name} in the alarm so they can see if you miss it`}
             leading={<RowMark icon={Icons.shield} />}
             onPress={openAlarm}
             accessibilityHint="Opens your alarms"

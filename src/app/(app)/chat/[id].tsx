@@ -5,32 +5,62 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BackButton, Icon, Icons, RowMark, useZOZARTheme } from '@/components/zo-zar-ui';
 import { useZOZARStore } from '@/components/zo-zar-store';
+import { useWhileVisible } from '@/hooks/use-while-visible';
 import { Touchable } from '@/components/motion';
 import { IconSize, MaxContentWidth, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
 import { createVoiceNotePlayer, VoiceNoteRecorder } from '@/services/voice-recorder-service';
 
+/** How long a new message can take to appear in a conversation that is open. */
+const CHECK_EVERY_MS = 5_000;
+
+/**
+ * One conversation, started afresh for each person.
+ *
+ * The router reuses this screen when only the id changes. Without the key, words typed to
+ * one person and not sent would be waiting in the next person's message box.
+ */
 export default function ChatRoute() {
-  const { styles, theme } = useZOZARTheme();
-  const chat = useMemo(() => makeChatStyles(theme), [theme]);
-  const { messages, members, chatRetention, loadMessages, subscribeMessages, addMessage, addVoiceMessage, setChatRetention } = useZOZARStore();
   const { id: rawId } = useLocalSearchParams<{ id: string }>();
   const id = Array.isArray(rawId) ? rawId[0] : rawId;
+  return <Conversation key={id} id={id} />;
+}
+
+function Conversation({ id }: { id: string | undefined }) {
+  const { styles, theme } = useZOZARTheme();
+  const chat = useMemo(() => makeChatStyles(theme), [theme]);
+  const { messages: held, messagesOf, members, alarmsKnown, chatRetention, loadMessages, refreshCircle, addMessage, addVoiceMessage, setChatRetention } = useZOZARStore();
   const member = members.find((item) => item.id === id && item.status === 'Accepted');
+  // The store holds one conversation at a time. Until this one arrives, the last one's
+  // messages must not appear under this person's name.
+  const loaded = messagesOf === id;
+  const messages = loaded ? held : [];
+  const ended = alarmsKnown && !member;
+  // Kept after they leave the circle, so the conversation still says whose it is.
+  const [known, setKnown] = useState(member);
+  if (member && member !== known) setKnown(member);
   const [draft, setDraft] = useState('');
   const [recording, setRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const recorder = useRef(new VoiceNoteRecorder()).current;
   const scroller = useRef<ScrollView>(null);
+  /** Whether the newest message is in view. Someone reading back is not pulled away from it. */
+  const atEnd = useRef(true);
   const players = useRef(new Map<string, ReturnType<typeof createVoiceNotePlayer>>()).current;
   const send = async () => {
     if (!draft.trim() || !id || sending) return;
     const body = draft.trim();
     setSending(true); setError(null);
+    atEnd.current = true;
     try { await addMessage(id, body); setDraft(''); }
-    catch (caught) { setError(caught instanceof Error ? caught.message : 'The message could not be sent.'); }
+    catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'The message could not be sent.');
+      // It may have been refused because they ended the connection while this was open.
+      void refreshCircle().catch(() => undefined);
+    }
     finally { setSending(false); }
   };
   const playVoice = (messageId: string, uri?: string) => {
@@ -42,20 +72,19 @@ export default function ChatRoute() {
   };
   const recordVoice = async () => { try { setError(null); if (!recording) { await recorder.start(); setRecordingSeconds(0); setRecording(true); } else if (id) { const artifact = await recorder.stop(); setRecording(false); await addVoiceMessage(id, artifact); } } catch (caught) { setRecording(false); setError(caught instanceof Error ? caught.message : 'The voice note could not be sent.'); } };
   const cancelVoice = async () => { await recorder.cancel(); setRecording(false); setRecordingSeconds(0); };
-  useEffect(() => {
-    if (id) void loadMessages(id).catch((caught) => setError(caught instanceof Error ? caught.message : 'Messages could not be loaded.'));
-    // The store action is intentionally omitted: it is recreated when message state changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-  useEffect(() => {
-    if (!id) return undefined;
-    let cleanup: (() => void) | undefined;
-    let active = true;
-    void subscribeMessages(id, () => { if (active) void loadMessages(id); }).then((next) => { if (active) cleanup = next; else next(); });
-    return () => { active = false; cleanup?.(); };
-    // These store actions are stable enough for one mounted chat and are intentionally keyed by chat id.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
+  useWhileVisible(
+    async () => {
+      if (!id) return;
+      try {
+        await loadMessages(id);
+        setLoadError(null);
+      } catch (caught) {
+        setLoadError(caught instanceof Error ? caught.message : 'Messages could not be loaded.');
+      }
+    },
+    CHECK_EVERY_MS,
+    id,
+  );
   useEffect(() => {
     if (!recording) return undefined;
     const timer = setInterval(() => setRecordingSeconds((seconds) => {
@@ -66,7 +95,7 @@ export default function ChatRoute() {
   }, [recording]);
   useEffect(() => () => { void recorder.cancel(); players.forEach((player) => player.release()); players.clear(); }, [players, recorder]);
   const canSend = !!draft.trim() && !sending && !recording;
-  const name = member?.name ?? 'Trusted person';
+  const name = known?.name ?? 'Conversation';
   return (
     <SafeAreaView style={[chat.safeArea, { backgroundColor: theme.background }]} edges={['top', 'bottom', 'left', 'right']}>
       <KeyboardAvoidingView style={chat.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
@@ -74,7 +103,7 @@ export default function ChatRoute() {
           <View style={chat.topBar}>
             {/* Reached from both Wake and People, so the label names no destination. */}
             <BackButton label="Back" />
-            <Touchable
+            {ended ? null : <Touchable
               accessibilityRole="button"
               accessibilityLabel="Conversation settings"
               accessibilityHint="Choose how long messages last"
@@ -84,16 +113,16 @@ export default function ChatRoute() {
               style={chat.iconButton}
             >
               <Icon as={Icons.more} size={IconSize.lg} color={theme.textSecondary} />
-            </Touchable>
+            </Touchable>}
           </View>
 
           <View style={chat.heading}>
             <Text accessibilityRole="header" style={chat.name} numberOfLines={2}>
               {name}
             </Text>
-            <RowMark letter={member?.initials ?? '?'} />
+            {known ? <RowMark letter={known.initials} /> : null}
           </View>
-          {member?.detail ? <Text style={chat.detail}>{member.detail}</Text> : null}
+          {known?.detail ? <Text style={chat.detail}>{known.detail}</Text> : null}
           <View style={chat.privacy}>
             <Icon as={Icons.lock} size={IconSize.sm} color={theme.subtle} />
             <Text style={chat.privacyText}>
@@ -107,9 +136,13 @@ export default function ChatRoute() {
           style={chat.flex}
           contentContainerStyle={chat.messages}
           keyboardShouldPersistTaps="handled"
-          onContentSizeChange={() => scroller.current?.scrollToEnd({ animated: false })}
+          onContentSizeChange={() => { if (atEnd.current) scroller.current?.scrollToEnd({ animated: false }); }}
+          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+            atEnd.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - Spacing.xxl;
+          }}
+          scrollEventThrottle={100}
         >
-          {messages.length === 0 ? (
+          {loaded && !ended && messages.length === 0 ? (
             <View style={chat.empty}>
               <Text style={chat.emptyTitle}>No messages yet</Text>
               <Text style={chat.emptyDetail}>
@@ -172,10 +205,10 @@ export default function ChatRoute() {
         </ScrollView>
 
         <View style={chat.column}>
-          {error ? (
+          {error ?? loadError ? (
             <View style={chat.errorBox}>
               <Text accessibilityRole="alert" style={chat.errorText}>
-                {error}
+                {error ?? loadError}
               </Text>
             </View>
           ) : null}
@@ -198,6 +231,11 @@ export default function ChatRoute() {
             </View>
           ) : null}
 
+          {ended ? (
+            <Text style={chat.ended}>
+              You two are no longer connected. You can read this conversation, but not add to it.
+            </Text>
+          ) : (
           <View style={chat.composer}>
             <Touchable
               accessibilityRole="button"
@@ -240,6 +278,7 @@ export default function ChatRoute() {
               <Icon as={Icons.send} size={IconSize.lg} color={canSend ? theme.accent : theme.subtle} />
             </Touchable>
           </View>
+          )}
         </View>
 
         <Modal visible={settingsOpen} transparent animationType="slide" onRequestClose={() => setSettingsOpen(false)}>
@@ -255,8 +294,8 @@ export default function ChatRoute() {
                 How long messages last
               </Text>
               <Text style={styles.cardDetail}>
-                This applies to both of you, and {name} is told when it changes. Messages already sent keep the
-                expiry they were sent with.
+                This applies to both of you, and {name} will see the new setting here. Messages already sent
+                keep the expiry they were sent with.
               </Text>
               <View accessibilityRole="radiogroup" style={styles.appearanceGroup}>
                 {(['7d', '30d'] as const).map((retention) => (
@@ -370,6 +409,7 @@ const makeChatStyles = (theme: Theme) =>
     textAction: { minHeight: MinTarget, justifyContent: 'center', paddingHorizontal: Spacing.sm },
     textActionLabel: { ...Type.action, color: theme.textSecondary },
 
+    ended: { ...Type.callout, color: theme.textSecondary, paddingVertical: Spacing.lg },
     composer: { flexDirection: 'row', alignItems: 'flex-end', gap: Spacing.sm, paddingVertical: Spacing.md },
     recordButton: {
       width: MinTarget,
