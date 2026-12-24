@@ -15,7 +15,8 @@ const plan = (over = {}) => ({
 });
 const alarm = (over = {}) => ({
   alarmId: 'p1', recurrence: 'daily', hour: 7, minute: 0, weekdays: [], localDate: null,
-  difficulty: 'Medium', soundKey: 'bright-rise', snoozeCount: 0, isTest: false, armed: true, ...over,
+  difficulty: 'Medium', soundKey: 'bright-rise', snoozeCount: 0, isTest: false, armed: true,
+  triggerAtMillis: new Date(2026, 0, 8, over.hour ?? 7, over.minute ?? 0).getTime(), ...over,
 });
 const only = (key, ids) => ({ arm: [], cancel: [], ready: [], past: [], [key]: ids });
 
@@ -54,6 +55,18 @@ test('leaves a correct alarm alone and replaces an outdated one', () => {
   assert.deepEqual(alarmChanges([weekly], [alarm({ recurrence: 'weekly', weekdays: [1, 5] })], [], now), only('ready', ['p1']));
   const once = plan({ scheduleType: 'once', scheduledDate: '2026-01-09' });
   assert.deepEqual(alarmChanges([once], [alarm({ recurrence: 'once', localDate: '2026-01-08' })], [], now), only('arm', ['p1']));
+});
+
+test('replaces an alarm still set for the last time zone', () => {
+  const elsewhere = new Date(2026, 0, 8, 10, 0).getTime();
+  assert.deepEqual(alarmChanges([plan()], [alarm({ triggerAtMillis: elsewhere })], [], now), only('arm', ['p1']));
+  // Left a year ahead by a date that was set forward and back.
+  assert.deepEqual(alarmChanges([plan()], [alarm({ triggerAtMillis: new Date(2027, 0, 8, 7, 0).getTime() })], [], now), only('arm', ['p1']));
+  // Rang a moment ago, then the clock stepped back a minute: tomorrow is right.
+  const justRang = new Date(2026, 0, 8, 6, 59);
+  assert.deepEqual(alarmChanges([plan()], [alarm({ triggerAtMillis: new Date(2026, 0, 9, 7, 0).getTime() })], [], justRang), only('ready', ['p1']));
+  // A late ring is off the hour on purpose.
+  assert.deepEqual(alarmChanges([plan()], [alarm({ triggerAtMillis: elsewhere, ringScheduledForMillis: 1 })], [], now), only('ready', ['p1']));
 });
 
 test('removes alarms no active plan asks for', () => {

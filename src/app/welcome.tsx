@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 import { useMemo } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -45,7 +45,7 @@ const greetingFor: Record<ReturnType<typeof dayPart>, string> = {
 export default function WelcomeRoute() {
   const { theme } = useZOZARTheme();
   const local = useMemo(() => makeStyles(theme), [theme]);
-  const { userName, wakePlans, members, deviceSchedule } = useZOZARStore();
+  const { userName, wakePlans, members, deviceSchedule, session, sessionHydrated, alarmsKnown, hydrationError, isHydrating } = useZOZARStore();
 
   const firstName = (userName || '').trim().split(/\s+/)[0];
 
@@ -75,6 +75,7 @@ export default function WelcomeRoute() {
 
   // "From now" is the planned gap to the alarm, never a claim about sleep.
   const beneath = (() => {
+    if (!alarmsKnown) return hydrationError && !isHydrating ? 'Your alarms did not load.' : 'Checking your alarms.';
     if (!next || untilWake === null) return wake ? 'The date of this alarm has passed.' : 'No alarm is set for tomorrow.';
     if (untilWake >= MINUTES_PER_DAY) return `${longDate(next)}.`;
     if (untilWake < 60) return `In ${describeDuration(untilWake)}.`;
@@ -100,6 +101,8 @@ export default function WelcomeRoute() {
       : wake && someoneAccepted
         ? `Nobody is notified if you sleep through this alarm yet. You can add ${first(someoneAccepted.name)} to it from Wake.`
         : 'Nobody is notified if you sleep through yet.';
+
+  if (sessionHydrated && !session) return <Redirect href={'/sign-in' as never} />;
 
   return (
     <SafeAreaView style={[local.safe, { backgroundColor: theme.background }]} edges={['top', 'bottom', 'left', 'right']}>
@@ -144,9 +147,11 @@ export default function WelcomeRoute() {
 
           {scheduleNote ? <Text style={local.note}>{scheduleNote}</Text> : null}
 
-          <View style={local.promiseCard}>
-            <Text style={local.promise}>{promise}</Text>
-          </View>
+          {alarmsKnown ? (
+            <View style={local.promiseCard}>
+              <Text style={local.promise}>{promise}</Text>
+            </View>
+          ) : null}
         </Arrive>
 
         {/*

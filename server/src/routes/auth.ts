@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 
@@ -203,9 +203,9 @@ authRoutes.post('/claim-account', async (c) => {
  * both are forced to sign in again. Losing a session is the correct price for detecting
  * a stolen one.
  *
- * The exception is a short grace period. A phone that loses its connection after the
- * server rotated but before the reply arrived still holds the old token, through no fault
- * of its own, and signing that person out would strand their morning's confirmation.
+ * The exception is a reply that never arrived. A phone that loses its connection, or is
+ * killed, after the server rotated still holds the old token through no fault of its own,
+ * and signing that person out would strand their morning's confirmation. See `canRetry`.
  */
 const REFRESH_REUSE_GRACE_MS = 60_000;
 
@@ -256,7 +256,7 @@ authRoutes.post('/refresh', async (c) => {
       .where(and(eq(schema.refreshTokens.id, existing.id), isNull(schema.refreshTokens.revokedAt)))
       .returning({ id: schema.refreshTokens.id });
 
-    if (!claimed && !(await isRecentRotation(tx, existing.id, existing.familyId))) return false;
+    if (!claimed && !(await canRetry(tx, existing.id, existing.familyId))) return false;
 
     const [replacement] = await tx
       .insert(schema.refreshTokens)
@@ -311,26 +311,46 @@ authRoutes.post('/sign-out', async (c) => {
 type Transaction = Parameters<Parameters<ReturnType<typeof getDatabase>['transaction']>[0]>[0];
 
 /**
- * Whether a spent token was rotated moments ago in a session that is still alive.
+ * Whether a spent token may be exchanged once more, because its reply was probably lost.
  *
- * The session has to have a live token left. Signing out and theft detection both revoke
- * every one, so a token rotated just before either cannot bring the session back.
+ * Straight after a rotation, yes: two copies of one request can both reach the server.
+ * Later, only if no newer token in the session was ever used, which is what replies that
+ * never arrived look like. The unused ones are retired at the same time with no successor,
+ * so if someone does hold one, its next use still ends the session for both.
+ *
+ * Either way the session must have a live token left. Signing out and theft detection both
+ * revoke every one, so a token rotated just before either cannot bring the session back.
  */
-async function isRecentRotation(tx: Transaction, tokenId: string, familyId: string): Promise<boolean> {
+async function canRetry(tx: Transaction, tokenId: string, familyId: string): Promise<boolean> {
+  // Locked, so copies of the same request are judged one after the other.
   const [spent] = await tx
     .select({ revokedAt: schema.refreshTokens.revokedAt, replacedBy: schema.refreshTokens.replacedBy })
     .from(schema.refreshTokens)
     .where(eq(schema.refreshTokens.id, tokenId))
+    .for('update')
     .limit(1);
   if (!spent?.revokedAt || !spent.replacedBy) return false;
-  if (Date.now() - spent.revokedAt.getTime() >= REFRESH_REUSE_GRACE_MS) return false;
 
-  const [live] = await tx
-    .select({ id: schema.refreshTokens.id })
+  const family = await tx
+    .select({
+      id: schema.refreshTokens.id,
+      live: sql<boolean>`${schema.refreshTokens.revokedAt} is null`,
+      // Retired and signed-out tokens are revoked too, but only a used one has a successor.
+      usedSince: sql<boolean>`${schema.refreshTokens.replacedBy} is not null and ${schema.refreshTokens.createdAt} >
+        (select own.created_at from ${schema.refreshTokens} own where own.id = ${tokenId})`,
+    })
     .from(schema.refreshTokens)
-    .where(and(eq(schema.refreshTokens.familyId, familyId), isNull(schema.refreshTokens.revokedAt)))
-    .limit(1);
-  return live !== undefined;
+    .where(eq(schema.refreshTokens.familyId, familyId));
+  const live = family.filter((token) => token.live).map((token) => token.id);
+  if (live.length === 0) return false;
+
+  if (Date.now() - spent.revokedAt.getTime() < REFRESH_REUSE_GRACE_MS) return true;
+  if (family.some((token) => token.usedSince)) return false;
+
+  await tx.update(schema.refreshTokens).set({ revokedAt: new Date() }).where(inArray(schema.refreshTokens.id, live));
+  // Starts the grace period again, for a second copy of this same request.
+  await tx.update(schema.refreshTokens).set({ revokedAt: new Date() }).where(eq(schema.refreshTokens.id, tokenId));
+  return true;
 }
 
 async function revokeFamily(familyId: string): Promise<void> {

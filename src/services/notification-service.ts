@@ -338,13 +338,13 @@ export async function scheduleCommitmentReminder(commitmentId: string, fireAt: D
   });
 }
 
-/** Signing out: reminders name what someone has planned, so they go with the account. */
-export async function cancelAllCommitmentReminders(): Promise<void> {
+/** Removes reminders for anything not in `keep`: deleted elsewhere, or another account's. */
+export async function cancelOtherCommitmentReminders(keep: Set<string>): Promise<void> {
   if (Platform.OS === 'web') return;
   const scheduled = await Notifications.getAllScheduledNotificationsAsync();
   await Promise.all(
     scheduled
-      .filter((request) => request.content.data?.type === 'commitment-reminder')
+      .filter((request) => request.content.data?.type === 'commitment-reminder' && !keep.has(String(request.content.data.commitmentId)))
       .map((request) => Notifications.cancelScheduledNotificationAsync(request.identifier)),
   );
 }

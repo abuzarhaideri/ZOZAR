@@ -12,6 +12,8 @@ import org.json.JSONObject
 import java.util.Calendar
 import java.util.Date
 
+/** Its changes are synchronized: a ring arrives on the main thread while the app may be
+ * restoring or changing the same alarm on another. */
 internal object AlarmScheduler {
   const val EXTRA_ALARM_ID = "alarmId"
 
@@ -22,6 +24,9 @@ internal object AlarmScheduler {
 
   /** An alarm the phone slept through by less than this still rings when it comes back. */
   private const val LATE_RING_MS = 30 * 60_000L
+
+  /** How far a clock is expected to step back on its own. Further was somebody's doing. */
+  private const val CLOCK_STEP_MS = 60 * 60_000L
   private const val MISSED_CHANNEL = "zo-zar-missed-alarm-v1"
 
   fun canSchedule(context: Context): Boolean =
@@ -29,7 +34,7 @@ internal object AlarmScheduler {
 
   /** Arms an alarm, replacing any earlier one with the same id. Everything that can fail
    * is checked first, so a refused change leaves the existing alarm armed. */
-  fun schedule(context: Context, alarm: JSONObject) {
+  @Synchronized fun schedule(context: Context, alarm: JSONObject) {
     if (!canSchedule(context)) throw IllegalStateException("Android precise-alarm access is not enabled.")
     val triggerAt = alarm.getLong("triggerAtMillis")
     if (triggerAt <= System.currentTimeMillis()) throw IllegalArgumentException("The alarm time must be in the future.")
@@ -41,17 +46,17 @@ internal object AlarmScheduler {
     manager(context).setAlarmClock(AlarmManager.AlarmClockInfo(triggerAt, activityIntent(context, alarm)), receiverIntent(context, id))
   }
 
-  fun cancel(context: Context, alarmId: String) {
+  @Synchronized fun cancel(context: Context, alarmId: String) {
     disarm(context, alarmId)
     AlarmStore.remove(context, alarmId)
     if (AlarmStore.ringing(context, alarmId) != null) stopRinging(context, alarmId)
   }
 
   /** Signing out: no alarm, ring or unsent event may outlive the account. */
-  fun cancelAll(context: Context) {
+  @Synchronized fun cancelAll(context: Context) {
     AlarmStore.all(context).keys.forEach { disarm(context, it) }
     AlarmStore.clear(context)
-    context.stopService(Intent(context, ZoZarAlarmService::class.java))
+    ZoZarAlarmService.stop(context)
   }
 
   /** Whether Android really holds this alarm, as opposed to it being in our own list. */
@@ -61,7 +66,7 @@ internal object AlarmScheduler {
       findReceiverIntent(context, alarm.getString("alarmId")) != null
 
   /** The alarm went off. */
-  fun ring(context: Context, alarmId: String) {
+  @Synchronized fun ring(context: Context, alarmId: String) {
     val alarm = AlarmStore.get(context, alarmId) ?: return
     // Copied before the alarm moves on to its next day: that resets the snooze count, and
     // reading it afterwards let a repeating alarm be snoozed without end.
@@ -70,19 +75,19 @@ internal object AlarmScheduler {
       .put(RING_STARTED_AT, System.currentTimeMillis())
     AlarmStore.putRinging(context, ring)
     runCatching { ZoZarAlarmService.start(context, alarmId) }
-    advance(context, alarm)
+    advance(context, alarm, rung = true)
   }
 
-  fun snooze(context: Context, alarmId: String, minutes: Int) {
+  @Synchronized fun snooze(context: Context, alarmId: String, minutes: Int) {
     val ring = AlarmStore.ringing(context, alarmId) ?: throw IllegalStateException("This alarm is not ringing.")
     if (ring.optInt("snoozeCount", 0) >= 1) throw IllegalStateException("This alarm has already been snoozed.")
     // Armed before the sound stops. If Android refuses, the alarm keeps ringing.
     ringAgain(context, ring, System.currentTimeMillis() + minutes.coerceAtLeast(1) * 60_000L, 1)
-    AlarmStore.addEvent(context, "snoozed", ring)
+    if (!ring.optBoolean("isTest")) AlarmStore.addEvent(context, "snoozed", ring)
     stopRinging(context, alarmId)
   }
 
-  fun complete(context: Context, alarmId: String) {
+  @Synchronized fun complete(context: Context, alarmId: String) {
     val stored = AlarmStore.get(context, alarmId)
     val snoozed = stored?.takeIf { it.optInt("snoozeCount", 0) >= 1 && it.optLong("triggerAtMillis") > System.currentTimeMillis() }
     val ring = AlarmStore.ringing(context, alarmId) ?: snoozed ?: return
@@ -95,7 +100,7 @@ internal object AlarmScheduler {
           AlarmStore.remove(context, alarmId)
         }
       } else if (snoozed != null) {
-        advance(context, stored)
+        advance(context, stored, rung = true)
       }
     }
     stopRinging(context, alarmId)
@@ -109,7 +114,7 @@ internal object AlarmScheduler {
    *
    * @param zoneChanged recompute from the wall-clock time, so 7:00 stays 7:00 after a flight.
    */
-  fun restoreAll(context: Context, zoneChanged: Boolean = false) {
+  @Synchronized fun restoreAll(context: Context, zoneChanged: Boolean = false) {
     recoverInterruptedRings(context)
     AlarmStore.all(context).values.forEach { alarm -> runCatching { restore(context, alarm, zoneChanged) } }
   }
@@ -131,7 +136,7 @@ internal object AlarmScheduler {
     }
     notifyMissed(context, alarm)
     if (alarm.optString("recurrence", "once") == "once") AlarmStore.remove(context, alarm.getString("alarmId"))
-    else advance(context, alarm)
+    else advance(context, alarm, rung = false)
   }
 
   /** Restarting the phone, or the app being killed, must not be a way out of the alarm. */
@@ -160,9 +165,11 @@ internal object AlarmScheduler {
 
   /** Moves a repeating alarm to its next day. A one-time alarm stays as it is until it is
    * completed, so an interrupted one can still be recovered. */
-  private fun advance(context: Context, alarm: JSONObject) {
+  private fun advance(context: Context, alarm: JSONObject, rung: Boolean) {
     if (alarm.optString("recurrence", "once") == "once") return
-    alarm.put(LAST_RUNG_FOR, alarm.optLong(RING_SCHEDULED_FOR, alarm.getLong("triggerAtMillis")))
+    // Only for a ring that happened. A missed one can be the work of someone setting the date
+    // forward and back again, and must not use up the real morning.
+    if (rung) alarm.put(LAST_RUNG_FOR, alarm.optLong(RING_SCHEDULED_FOR, alarm.getLong("triggerAtMillis")))
     alarm.remove(RING_SCHEDULED_FOR)
     alarm.put("snoozeCount", 0)
     alarm.put("triggerAtMillis", nextTrigger(alarm, System.currentTimeMillis()) ?: return)
@@ -175,7 +182,7 @@ internal object AlarmScheduler {
     val next = AlarmStore.ringing(context).lastOrNull()
     // Two alarms can overlap. Finishing one hands the sound to the other.
     if (next != null) runCatching { ZoZarAlarmService.start(context, next.getString("alarmId")) }
-    else context.stopService(Intent(context, ZoZarAlarmService::class.java))
+    else ZoZarAlarmService.stop(context)
   }
 
   private fun nextTrigger(alarm: JSONObject, now: Long): Long? {
@@ -191,8 +198,10 @@ internal object AlarmScheduler {
       return at(Calendar.getInstance().apply { clear(); set(date[0], date[1] - 1, date[2]) })
     }
 
-    // A clock that steps back a minute must not ring the same morning twice.
-    val after = maxOf(now, alarm.optLong(LAST_RUNG_FOR))
+    // A clock that steps back a minute must not ring the same morning twice. A ring recorded
+    // further ahead than that happened under a wrong date, and says nothing about this one.
+    val lastRung = alarm.optLong(LAST_RUNG_FOR)
+    val after = if (lastRung - now < CLOCK_STEP_MS) maxOf(now, lastRung) else now
     val weekdays = alarm.optJSONArray("weekdays")
     val selected = if (alarm.optString("recurrence") == "weekly" && weekdays != null) {
       (0 until weekdays.length()).map { weekdays.optInt(it) }.toSet()
@@ -203,6 +212,21 @@ internal object AlarmScheduler {
       if (trigger > after && (selected.isEmpty() || day.get(Calendar.DAY_OF_WEEK) - 1 in selected)) return trigger
     }
     return null
+  }
+
+  /** Whether Do Not Disturb is set to silence alarms too. Android then mutes the sound and the
+   * vibration while everything here reports success, and no app may override it. */
+  fun silencedByDoNotDisturb(context: Context): Boolean {
+    val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    return when (manager.currentInterruptionFilter) {
+      NotificationManager.INTERRUPTION_FILTER_NONE -> true
+      // Alarms could not be left out of priority mode before Android 9.
+      NotificationManager.INTERRUPTION_FILTER_PRIORITY -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && runCatching {
+        val policy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) manager.consolidatedNotificationPolicy else manager.notificationPolicy
+        policy.priorityCategories and NotificationManager.Policy.PRIORITY_CATEGORY_ALARMS == 0
+      }.getOrDefault(false)
+      else -> false
+    }
   }
 
   private fun notifyMissed(context: Context, alarm: JSONObject) {
@@ -232,6 +256,8 @@ internal object AlarmScheduler {
   }
 
   private fun baseIntent(context: Context, alarmId: String) = Intent(context, ZoZarAlarmReceiver::class.java).putExtra(EXTRA_ALARM_ID, alarmId)
+    // Ahead of the queue of ordinary broadcasts, which is long just after a restart.
+    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
   private fun receiverIntent(context: Context, alarmId: String): PendingIntent =
     PendingIntent.getBroadcast(context, alarmId.hashCode(), baseIntent(context, alarmId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
   private fun findReceiverIntent(context: Context, alarmId: String): PendingIntent? =

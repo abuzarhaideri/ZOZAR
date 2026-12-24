@@ -39,7 +39,7 @@ export default function BedtimeRoute() {
   const { theme } = useZOZARTheme();
   const styles = useMemo(() => makeStyles(theme), [theme]);
   const { height } = useWindowDimensions();
-  const { wakePlans, deviceSchedule } = useZOZARStore();
+  const { wakePlans, deviceSchedule, alarmsKnown, isHydrating, hydrationError } = useZOZARStore();
 
   // The screen may be left open on the nightstand; keep "from now" honest by the minute.
   const [now, setNow] = useState(() => new Date());
@@ -101,9 +101,14 @@ export default function BedtimeRoute() {
 
   const notArmed = wake && deviceState && deviceState.status !== 'scheduled';
 
+  // Until the alarms are known, "nothing is set to wake you" could be false.
+  const unknown = alarmsKnown ? null : hydrationError && !isHydrating ? 'Your alarms did not load' : 'Checking your alarms';
+
   const wakeSummary = wake && clock
     ? ['Next wake-up', clock.spoken, spokenDistance, wake.repeatLabel].filter(Boolean).join(', ')
-    : hasAnyPlan
+    : unknown
+      ? unknown
+      : hasAnyPlan
       ? 'Your alarm is off. Nothing is set to wake you.'
       : 'No alarm set. Nothing is set to wake you.';
 
@@ -137,8 +142,8 @@ export default function BedtimeRoute() {
                 </>
               ) : (
                 <>
-                  <Text style={styles.stateTitle}>{hasAnyPlan ? 'Your alarm is off' : 'No alarm set'}</Text>
-                  <Text style={styles.muted}>Nothing is set to wake you.</Text>
+                  <Text style={styles.stateTitle}>{unknown ?? (hasAnyPlan ? 'Your alarm is off' : 'No alarm set')}</Text>
+                  {unknown ? null : <Text style={styles.muted}>Nothing is set to wake you.</Text>}
                 </>
               )}
             </View>

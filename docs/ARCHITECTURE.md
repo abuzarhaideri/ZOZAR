@@ -81,7 +81,9 @@ Appwrite owned sessions; now the API does.
 - Access token: JWT, HS256 via `jose`, 15-minute expiry, held in memory on the client.
 - Refresh token: opaque 32-byte random value, only its SHA-256 hash stored. Rotated on
   every use. Tokens carry a `family_id`; presenting an already-rotated token revokes the
-  whole family, which detects theft and replay.
+  whole family, which detects theft and replay. The exception is a lost reply: within 60
+  seconds, or for as long as no newer token in the family has been used, the old token is
+  exchanged once more and the unused ones are retired.
 - Client stores only the refresh token, in `expo-secure-store`.
 
 ### Migrated accounts cannot keep their passwords

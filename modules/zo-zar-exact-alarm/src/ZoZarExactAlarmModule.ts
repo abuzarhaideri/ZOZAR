@@ -20,6 +20,8 @@ export type NativeAlarmPayload = {
   snoozeCount?: number;
 };
 export type ScheduledNativeAlarm = NativeAlarmPayload & {
+  /** Set while a late or snoozed ring is pending: the time it was first due. */
+  ringScheduledForMillis?: number;
   /** Whether Android really holds this alarm right now. */
   armed: boolean;
 };
@@ -31,6 +33,7 @@ export type NativeAlarmEvent = { eventId: string; type: 'snoozed' | 'completed';
 type ZoZarExactAlarmNativeModule = {
   getStatus: () => Promise<ExactAlarmStatus>;
   getFullScreenAlarmStatus: () => Promise<FullScreenAlarmStatus>;
+  isSilencedByDoNotDisturb: () => Promise<boolean>;
   scheduleAlarm: (payload: NativeAlarmPayload) => Promise<void>;
   cancelAlarm: (alarmId: string) => Promise<void>;
   snoozeAlarm: (alarmId: string, minutes: number) => Promise<void>;
@@ -75,6 +78,8 @@ function requireModule() {
 }
 
 export const getFullScreenAlarmStatus = () => requireModule().getFullScreenAlarmStatus();
+/** Whether Do Not Disturb would mute an alarm. Android lets no app override that. */
+export const isSilencedByDoNotDisturb = () => requireModule().isSilencedByDoNotDisturb();
 export const scheduleAlarm = (payload: NativeAlarmPayload) => requireModule().scheduleAlarm(payload);
 export const cancelAlarm = (alarmId: string) => requireModule().cancelAlarm(alarmId);
 export const snoozeAlarm = (alarmId: string, minutes = 5) => requireModule().snoozeAlarm(alarmId, minutes);
@@ -90,4 +95,4 @@ export const openRingingAlarm = () => requireModule().openRingingAlarm();
 export const getPendingEvents = () => requireModule().getPendingEvents();
 export const acknowledgePendingEvent = (eventId: string) => requireModule().acknowledgePendingEvent(eventId);
 
-export default { getStatus, getFullScreenAlarmStatus, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, cancelAllAlarms, restoreAlarms, getScheduledAlarms, getRingingAlarmIds, openRingingAlarm, getPendingEvents, acknowledgePendingEvent };
+export default { getStatus, getFullScreenAlarmStatus, isSilencedByDoNotDisturb, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, cancelAllAlarms, restoreAlarms, getScheduledAlarms, getRingingAlarmIds, openRingingAlarm, getPendingEvents, acknowledgePendingEvent };

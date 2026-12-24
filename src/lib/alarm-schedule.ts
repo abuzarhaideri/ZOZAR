@@ -29,6 +29,9 @@ export type ArmedAlarm = {
   localDate?: string | null;
   difficulty: string;
   soundKey: string;
+  triggerAtMillis: number;
+  /** Set while a late or snoozed ring is pending: the time it was first due. */
+  ringScheduledForMillis?: number;
   snoozeCount?: number;
   isTest?: boolean;
   /** Whether Android really holds it, rather than it only being in the module's list. */
@@ -62,8 +65,25 @@ function sameDays(left: number[], right: number[]) {
   return [...left].sort().join() === [...right].sort().join();
 }
 
-function matches(alarm: ArmedAlarm, plan: SchedulablePlan) {
+/**
+ * Whether Android will ring at the right instant, not only with the right settings.
+ *
+ * It will not if the time zone or the date changed while the app could not hear about it:
+ * the alarm then reads as another hour on this phone's clock, or is a day or a year late.
+ */
+function onTime(alarm: ArmedAlarm, plan: SchedulablePlan, now: Date) {
+  if (alarm.ringScheduledForMillis) return true;
+  const at = new Date(alarm.triggerAtMillis);
+  if (at.getHours() !== alarm.hour || at.getMinutes() !== alarm.minute) return false;
+  const next = nextRing(plan, now)?.getTime() ?? 0;
+  // A ring due within the hour that Android has already moved past is one that just rang,
+  // on a clock that then stepped back. Setting it again would ring twice.
+  return at.getTime() <= next || next - now.getTime() < 60 * 60_000;
+}
+
+function matches(alarm: ArmedAlarm, plan: SchedulablePlan, now: Date) {
   return (
+    onTime(alarm, plan, now) &&
     alarm.recurrence === plan.scheduleType &&
     alarm.hour * 60 + alarm.minute === minutesOf(plan.time) &&
     (plan.scheduleType !== 'weekly' || sameDays(alarm.weekdays ?? [], plan.weekdays)) &&
@@ -107,7 +127,7 @@ export function alarmChanges(
 
   for (const plan of active) {
     const held = alarms.find((alarm) => alarm.alarmId === plan.id);
-    if (ringing.has(plan.id) || snoozed.has(plan.id) || (held?.armed && matches(held, plan))) changes.ready.push(plan.id);
+    if (ringing.has(plan.id) || snoozed.has(plan.id) || (held?.armed && matches(held, plan, now))) changes.ready.push(plan.id);
     else if (nextRing(plan, now)) changes.arm.push(plan.id);
     else changes.past.push(plan.id);
   }
@@ -116,5 +136,5 @@ export function alarmChanges(
 
 /** Whether a message is about something Android has to allow, so "Review permissions" helps. */
 export function isPermissionProblem(message: string | null | undefined): boolean {
-  return /permission|exact-alarm|precise-alarm|do not disturb/i.test(message ?? '');
+  return /permission|exact-alarm|precise-alarm/i.test(message ?? '');
 }

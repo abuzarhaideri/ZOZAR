@@ -58,6 +58,8 @@ export default function WakeRoute() {
     deleteWakePlan,
     refreshDeviceSchedule,
     isHydrating,
+    alarmsKnown,
+    hydrationError,
   } = useZOZARStore();
   const params = useLocalSearchParams<{ edit?: string }>();
   const [editorOpen, setEditorOpen] = useState(false);
@@ -171,7 +173,8 @@ export default function WakeRoute() {
       difficulty: value.difficulty,
       soundKey: value.soundKey,
       graceMinutes: value.graceMinutes,
-      active: current?.status === 'Active',
+      // Left out when editing: the alarm may have been switched on since this sheet opened.
+      ...(editingId ? {} : { active: false }),
     });
     setAlarmConfig(value);
     closeEditor();
@@ -235,7 +238,11 @@ export default function WakeRoute() {
 
       {error ? notice(error, reviewPermissions) : null}
 
-      {wakePlans.length === 0 ? (
+      {!alarmsKnown ? (
+        <Text style={wake.empty} accessibilityLiveRegion="polite">
+          {hydrationError && !isHydrating ? `Your alarms did not load. ${hydrationError}` : 'Checking your alarms.'}
+        </Text>
+      ) : wakePlans.length === 0 ? (
         <Text style={wake.empty}>
           No alarms yet. New ones start paused, so you can check the time and the challenge before
           one actually rings.
@@ -297,7 +304,7 @@ export default function WakeRoute() {
         })}
       </View>
 
-      {wakePlans.length >= MAX_WAKE_PLANS ? (
+      {!alarmsKnown ? null : wakePlans.length >= MAX_WAKE_PLANS ? (
         <Text style={wake.limit}>
           Three is the limit. More alarms than that and none of them mean anything.
         </Text>

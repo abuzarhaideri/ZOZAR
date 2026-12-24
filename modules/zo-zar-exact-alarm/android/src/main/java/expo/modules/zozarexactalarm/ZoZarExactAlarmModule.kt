@@ -33,6 +33,11 @@ class ZoZarExactAlarmModule : Module() {
       if (manager.canUseFullScreenIntent()) "granted" else "not-granted"
     }
 
+    AsyncFunction("isSilencedByDoNotDisturb") {
+      val context = appContext.reactContext ?: return@AsyncFunction false
+      AlarmScheduler.silencedByDoNotDisturb(context)
+    }
+
     AsyncFunction("scheduleAlarm") { payload: Map<String, Any?> ->
       val context = appContext.reactContext ?: throw IllegalStateException("React context is unavailable.")
       AlarmScheduler.schedule(context, AlarmStore.fromMap(payload))

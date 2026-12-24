@@ -21,7 +21,7 @@ import { clockParts, nowMinutes } from '@/lib/time';
 export default function WakeConfirmedRoute() {
   const { theme } = useZOZARTheme();
   const wake = useMemo(() => makeWakeStyles(theme), [theme]);
-  const { session, syncWakeEvents } = useZOZARStore();
+  const { session, syncWakeEvents, retryHydration } = useZOZARStore();
   const params = useLocalSearchParams<{ id: string; nativeCompleted?: string; at?: string }>();
   const answered = params.nativeCompleted === '1';
   const answeredAt = Number(params.at);
@@ -30,7 +30,14 @@ export default function WakeConfirmedRoute() {
   useEffect(() => {
     if (!answered || !session) return undefined;
     let mounted = true;
-    void syncWakeEvents().then((everything) => { if (mounted) setSent(everything); });
+    // This screen can still be open from the last alarm; its answer is not this one's.
+    setSent(null);
+    void syncWakeEvents().then((everything) => {
+      if (!mounted) return;
+      setSent(everything);
+      // Wake then shows the next ring rather than the one just answered.
+      void retryHydration();
+    });
     return () => { mounted = false; };
     // Sent once per answer; the store retries whenever the app comes back to the front.
     // eslint-disable-next-line react-hooks/exhaustive-deps

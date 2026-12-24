@@ -110,6 +110,7 @@ export default function WakeHomeRoute() {
     members,
     hydrationError,
     isHydrating,
+    alarmsKnown,
     toggleCommitment,
     toggleWakePlan,
     updateWakePlan,
@@ -192,6 +193,7 @@ export default function WakeHomeRoute() {
   const part = dayPart(now.getHours());
 
   const heading = (() => {
+    if (!plan && !alarmsKnown) return hydrationError && !isHydrating ? 'Your alarms did not load.' : 'Checking your alarms.';
     if (!plan) return part === 'morning' || part === 'afternoon' ? 'No alarm set yet.' : 'Nothing set for the morning.';
     if (!enabled) return 'This alarm is off.';
     if (blocked) return 'This alarm can’t ring yet.';
@@ -201,6 +203,7 @@ export default function WakeHomeRoute() {
   })();
 
   const subhead = (() => {
+    if (!plan && !alarmsKnown) return null;
     if (!plan) return 'Choose a time you need to be up, and someone to check on you if you sleep through it.';
     if (!enabled) return 'Turn it back on below, or tap the clock to change it.';
     return null;
@@ -250,7 +253,7 @@ export default function WakeHomeRoute() {
 
   // A change that just failed is what the person is looking at; a standing problem waits.
   const problem = toggleError ?? (blocked ? device?.error ?? 'This phone could not set the alarm.' : null);
-  const problemTitle = toggleError ? 'That did not change' : 'This alarm can’t ring yet';
+  const problemTitle = blocked ? 'This alarm can’t ring yet' : 'That did not change';
 
   const switchLabel = plan ? `Wake alarm at ${displayTime(plan.time)}` : 'Wake alarm';
 
@@ -372,11 +375,11 @@ export default function WakeHomeRoute() {
         ))}
 
         <HearthRow
-          title={shown.length ? 'See the days ahead' : 'Nothing planned for tomorrow'}
+          title={shown.length || !alarmsKnown ? 'See the days ahead' : 'Nothing planned for tomorrow'}
           detail={
             remaining
               ? `${remaining} more today and tomorrow`
-              : shown.length
+              : shown.length || !alarmsKnown
                 ? undefined
                 : 'Add something you need to be up for'
           }
@@ -421,7 +424,7 @@ export default function WakeHomeRoute() {
             accessibilityHint="Opens People"
             last
           />
-        ) : (
+        ) : !alarmsKnown ? null : (
           <HearthRow
             title={plan ? 'Nobody is watching this alarm yet' : 'No trusted person yet'}
             detail="Invite someone who can check on you"

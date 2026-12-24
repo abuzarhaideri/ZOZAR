@@ -13,10 +13,14 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.Space
 import android.widget.TextView
 import org.json.JSONObject
@@ -93,7 +97,20 @@ class ZoZarAlarmActivity : Activity() {
       setBackgroundColor(colorBackground)
     }
     window.decorView.setBackgroundColor(colorBackground)
-    setContentView(root)
+    // Scrolls when it has to. On a small phone, in landscape or with large text the button
+    // would otherwise lie below the screen, and with it the only way to stop the alarm.
+    val scroll = ScrollView(this).apply {
+      isFillViewport = true
+      addView(root, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+      // Android 15 draws apps behind the system bars and the keyboard. Before that these are
+      // already taken care of, and arrive here as zero.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setOnApplyWindowInsetsListener { view, insets ->
+        val covered = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+        view.setPadding(covered.left, covered.top, covered.right, covered.bottom)
+        insets
+      }
+    }
+    setContentView(scroll)
     root.addView(label("ZO-ZAR", 14f, colorTextSecondary).apply { letterSpacing = .08f })
     root.addView(Space(this).apply { minimumHeight = dp(42) })
     return root
@@ -159,10 +176,15 @@ class ZoZarAlarmActivity : Activity() {
     val error = label("", 14f, colorError).apply { visibility = View.INVISIBLE; setPadding(0, dp(10), 0, 0) }
     root.addView(error)
     root.addView(Space(this).apply { layoutParams = LinearLayout.LayoutParams(1, 0, 1f) })
-    root.addView(button(if (step == prompts.lastIndex) "I’m awake" else "Continue", true) {
-      if (input?.text?.toString()?.trim() != answers[step]) { error.text = "That answer isn’t right yet. Try again."; error.visibility = View.VISIBLE; return@button }
+    fun submit() {
+      if (input?.text?.toString()?.trim() != answers[step]) { error.text = "That answer isn’t right yet. Try again."; error.visibility = View.VISIBLE; return }
       if (step < prompts.lastIndex) { step += 1; showStep(difficulty) } else complete()
-    })
+    }
+    root.addView(button(if (step == prompts.lastIndex) "I’m awake" else "Continue", true) { submit() })
+    if (difficulty != "Hard") input?.apply {
+      imeOptions = EditorInfo.IME_ACTION_DONE
+      setOnEditorActionListener { _, action, _ -> (action == EditorInfo.IME_ACTION_DONE).also { if (it) submit() } }
+    }
     input?.requestFocus()
   }
 

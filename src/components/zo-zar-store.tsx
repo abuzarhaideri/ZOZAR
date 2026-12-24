@@ -6,17 +6,18 @@ import {
   getPendingEvents,
   getRingingAlarmIds,
   getScheduledAlarms,
+  isSilencedByDoNotDisturb,
   openRingingAlarm,
   restoreAlarms,
   type NativeAlarmEvent,
 } from '../../modules/zo-zar-exact-alarm';
 
-import { alarmChanges, nextRing } from '@/lib/alarm-schedule';
+import { alarmChanges, nextRing, SOUND_TEST_PREFIX } from '@/lib/alarm-schedule';
 import { ApiError, onSessionRejected } from '@/lib/api-client';
 import { minutesOf } from '@/lib/time';
 import {
-  cancelAllCommitmentReminders,
   cancelCommitmentReminder,
+  cancelOtherCommitmentReminders,
   cancelWakeNotification,
   getScheduledWakePlanIds,
   scheduleCommitmentReminder,
@@ -71,6 +72,8 @@ type AppStore = {
   chatRetention: ChatRetention;
   hydrationError: string | null;
   isHydrating: boolean;
+  /** False until this account's alarms are known, so an empty list is not read as "none set". */
+  alarmsKnown: boolean;
   completePermissionSetup: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (name: string, email: string, password: string) => Promise<RepositoryAuthResult>;
@@ -128,6 +131,18 @@ function wakeNotificationInput(plan: WakePlan) {
   };
 }
 
+const SILENCED =
+  'Do Not Disturb is set to silence alarms on this phone, so this alarm would make no sound. Allow alarms in your phone’s Do Not Disturb settings.';
+
+/** What to say about an alarm Android holds: set, unless it would ring without a sound. */
+async function armedState(): Promise<DeviceScheduleState> {
+  const silenced = Platform.OS === 'android' && (await isSilencedByDoNotDisturb().catch(() => false));
+  return silenced ? { status: 'error', error: SILENCED } : { status: 'scheduled' };
+}
+
+/** The server's own limit for a late report, RING_MAX_AGE_MS in server/src/routes/wake.ts. */
+const EVENT_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+
 const PAST_ALARM = 'The date of this alarm has passed. Choose a new date.';
 
 /** Waits for work that is worth a moment but must not hold someone up. */
@@ -162,6 +177,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const [chatRetention, setChatRetentionState] = useState<ChatRetention>('30d');
   const [hydrationError, setHydrationError] = useState<string | null>(null);
   const [isHydrating, setIsHydrating] = useState(false);
+  const [alarmsKnown, setAlarmsKnown] = useState(false);
 
   /**
    * The latest values, readable from work that outlives the render that started it. State
@@ -175,6 +191,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
   const alarmChangesMade = useRef(0);
   const refreshing = useRef<Promise<void> | null>(null);
   const syncing = useRef<Promise<boolean> | null>(null);
+  const restoring = useRef<Promise<void> | null>(null);
 
   function applySession(next: RepositorySession | null) {
     sessionRef.current = next;
@@ -191,6 +208,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setWakeOccurrences(next.wakeOccurrences);
     setMembers(next.members);
     applyPlans(mergeWakeData(next.wakePlans, next.wakeOccurrences));
+    setAlarmsKnown(true);
   }
 
   function clearAccount() {
@@ -205,6 +223,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     setMessages([]);
     setHydrationError(null);
     setIsHydrating(false);
+    setAlarmsKnown(false);
     // Work still running belongs to this account; the next one must not wait on it.
     refreshing.current = null;
     syncing.current = null;
@@ -282,12 +301,13 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
 
     const next: Record<string, DeviceScheduleState> = {};
     for (const plan of plans) next[plan.id] = { status: 'not-scheduled' };
-    for (const id of changes.ready) next[id] = { status: 'scheduled' };
+    const armed = await armedState();
+    for (const id of changes.ready) next[id] = armed;
     for (const id of changes.past) next[id] = { status: 'error', error: PAST_ALARM };
     for (const id of changes.arm) {
       const plan = plans.find((item) => item.id === id)!;
       next[id] = await scheduleWakeNotifications(wakeNotificationInput(plan))
-        .then((): DeviceScheduleState => ({ status: 'scheduled' }))
+        .then(() => armed)
         .catch((caught): DeviceScheduleState => ({ status: 'error', error: errorMessage(caught) }));
     }
     setDeviceSchedule(next);
@@ -322,16 +342,22 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     if (!sessionRef.current) return events.length === 0;
     let allSent = true;
     for (const event of events) {
+      if (event.alarmId.startsWith(SOUND_TEST_PREFIX)) {
+        await acknowledgePendingEvent(event.eventId).catch(() => undefined);
+        continue;
+      }
       const at = new Date(event.createdAtMillis);
       const due = new Date(event.ringScheduledForMillis ?? event.createdAtMillis);
       try {
         if (event.type === 'snoozed') await repository.snoozeRing(event.alarmId, due, at);
         else await repository.confirmRing(event.alarmId, due, at);
       } catch (caught) {
-        // Kept and sent again later, unless the server understood it and will never take
-        // it: the alarm was deleted, or the event is too old to matter.
-        const refused = caught instanceof ApiError && [400, 404, 409].includes(caught.status);
-        if (!refused) {
+        // Kept and sent again later, unless it can never be taken: the alarm was deleted, or
+        // the event is too old to matter. A recent one refused as invalid is kept, because a
+        // phone clock running ahead makes a ring look as if it has not happened yet.
+        const status = caught instanceof ApiError ? caught.status : 0;
+        const tooOld = Date.now() - due.getTime() > EVENT_MAX_AGE_MS;
+        if (status !== 404 && !(status === 400 && tooOld)) {
           allSent = false;
           if (caught instanceof ApiError && caught.code === 'network') break;
           continue;
@@ -342,9 +368,14 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     return allSent;
   }
 
-  /** One sender at a time, so an event is not reported twice. */
+  /**
+   * One sender at a time, so an event is not reported twice.
+   *
+   * A call that finds one already running waits and sends again: the running one read its
+   * list before this caller's event existed, and its "all sent" would be about the others.
+   */
   function syncWakeEvents(): Promise<boolean> {
-    if (syncing.current) return syncing.current;
+    if (syncing.current) return syncing.current.then(syncWakeEvents, syncWakeEvents);
     const run: Promise<boolean> = sendWakeEvents().finally(() => { if (syncing.current === run) syncing.current = null; });
     syncing.current = run;
     return run;
@@ -378,6 +409,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       if (!signedInStill()) return;
       setCommitments(nextCommitments);
       setMembers(nextMembers);
+      void cancelOtherCommitmentReminders(new Set(nextCommitments.map((item) => item.id))).catch(() => undefined);
       setReminders(nextCommitments);
       await oneAtATime(async () => {
         // An alarm was changed while these lists were on their way, so they may show it
@@ -386,6 +418,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
         if (!signedInStill()) return;
         setWakeOccurrences(occurrences);
         applyPlans(mergeWakeData(plans, occurrences));
+        setAlarmsKnown(true);
         loadedFor.current = current.userId;
         await matchTimezone();
         await matchAlarms(true).catch(() => undefined);
@@ -396,6 +429,11 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     } finally {
       if (signedInStill()) setIsHydrating(false);
     }
+  }
+
+  /** For after something changed: a refresh already under way may have read the old state. */
+  function refreshAgain(): Promise<void> {
+    return refreshing.current ? refreshing.current.then(refresh) : refresh();
   }
 
   function refresh(): Promise<void> {
@@ -415,7 +453,8 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     if (!nextRing(plan)) throw new Error(PAST_ALARM);
     try {
       await scheduleWakeNotifications(wakeNotificationInput(plan));
-      setDeviceSchedule((current) => ({ ...current, [plan.id]: { status: 'scheduled' } }));
+      const armed = await armedState();
+      setDeviceSchedule((current) => ({ ...current, [plan.id]: armed }));
     } catch (caught) {
       const message = errorMessage(caught);
       setDeviceSchedule((current) => ({ ...current, [plan.id]: { status: 'error', error: message } }));
@@ -442,11 +481,33 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     registerPushToken();
   }
 
+  async function isSnoozed(id: string) {
+    if (Platform.OS !== 'android') return false;
+    return (await getScheduledAlarms()).some((alarm) => alarm.alarmId === id && alarm.armed && (alarm.snoozeCount ?? 0) > 0);
+  }
+
+  function restoreSession(): Promise<void> {
+    if (restoring.current) return restoring.current;
+    const run: Promise<void> = repository.restoreSession()
+      .then((next) => {
+        if (next && !sessionRef.current) beginSession(next, next.email?.split('@')[0] ?? '');
+      })
+      .catch((caught) => setHydrationError(errorMessage(caught)))
+      .finally(() => {
+        restoring.current = null;
+        setSessionHydrated(true);
+      });
+    restoring.current = run;
+    return run;
+  }
+
   /** The server first: if it refuses, nothing on the phone has changed. */
   async function changePlan(id: string, input: Partial<RepositoryWakePlanInput>): Promise<WakePlan> {
     const current = plansRef.current.find((plan) => plan.id === id);
     const active = Boolean(current?.status === 'Active' && input.active !== false);
     if (active) await requireWakePermissions('changing an alarm that is on');
+    // Setting the new time would take the place of the ring that is still to come.
+    if (active && await isSnoozed(id)) throw new Error('This alarm is snoozed. You can change it once it has rung again.');
     const updated = await plansAfter(await repository.updateWakePlan(id, { ...input, active }));
     if (active) await armPlan(updated); else await disarmPlan(id);
     return updated;
@@ -461,7 +522,9 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
         await restoreAlarms().catch(() => undefined);
         await openRingingAlarm().catch(() => false);
       }
+      // Signed out may only mean the first launch had no connection to ask who this is.
       if (sessionRef.current) await refresh();
+      else await restoreSession();
     };
     void check();
     const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void check(); });
@@ -497,16 +560,6 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
       .then((complete) => setPermissionsSetupComplete(complete))
       .finally(() => setSetupHydrated(true));
   }, []);
-  useEffect(() => {
-    repository.restoreSession()
-      .then((next) => {
-        if (next) beginSession(next, next.email?.split('@')[0] ?? '');
-      })
-      .catch((caught) => setHydrationError(errorMessage(caught)))
-      .finally(() => setSessionHydrated(true));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repository]);
-
   const value = useMemo<AppStore>(() => ({
     repository,
     integrationMode: repository.mode,
@@ -525,6 +578,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     chatRetention,
     hydrationError,
     isHydrating,
+    alarmsKnown,
     completePermissionSetup: async () => {
       await markPermissionSetupComplete();
       setPermissionsSetupComplete(true);
@@ -542,7 +596,7 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
         await repository.signOut();
       } finally {
         if (Platform.OS === 'android') await cancelAllAlarms().catch(() => undefined);
-        await cancelAllCommitmentReminders().catch(() => undefined);
+        await cancelOtherCommitmentReminders(new Set()).catch(() => undefined);
         clearOfflineData();
         clearAccount();
       }
@@ -617,17 +671,18 @@ export function ZOZARStoreProvider({ children }: PropsWithChildren) {
     }),
     refreshDeviceSchedule: () => oneAtATime(async () => {
       const ringable = new Set(await getScheduledWakePlanIds());
+      const armed = await armedState();
       setDeviceSchedule((current) => Object.fromEntries(plansRef.current.map((plan): [string, DeviceScheduleState] => {
         if (plan.status !== 'Active') return [plan.id, { status: 'not-scheduled' }];
-        if (ringable.has(plan.id)) return [plan.id, { status: 'scheduled' }];
+        if (ringable.has(plan.id)) return [plan.id, armed];
         // Keep the reason it failed: "not set" alone tells nobody what to do about it.
         return [plan.id, current[plan.id]?.status === 'error' ? current[plan.id]! : { status: 'not-scheduled' }];
       })));
     }),
-    retryHydration: refresh,
+    retryHydration: refreshAgain,
     // The functions above read refs, not captured state.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, wakePlans]);
+  }), [alarmsKnown, chatRetention, commitments, deviceSchedule, hydrationError, isHydrating, members, messages, permissionsSetupComplete, profilePhotoUri, repository, session, sessionHydrated, setupHydrated, userName, wakeOccurrences, wakePlans]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

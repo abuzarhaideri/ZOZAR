@@ -133,7 +133,8 @@ suite('auth routes', () => {
 
     it('refuses to reuse a rotated token', async () => {
       const first = await signUp();
-      await post('/auth/refresh', { refreshToken: first });
+      const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/refresh', { refreshToken: second });
       await agePastGrace();
       const replay = await post('/auth/refresh', { refreshToken: first });
       expect(replay.status).toBe(401);
@@ -144,12 +145,33 @@ suite('auth routes', () => {
       // is legitimate, so both lose the session.
       const first = await signUp();
       const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      const third = (await post('/auth/refresh', { refreshToken: second })).body!.refreshToken as string;
 
       await agePastGrace();
       await post('/auth/refresh', { refreshToken: first });
 
-      const stillValid = await post('/auth/refresh', { refreshToken: second });
+      const stillValid = await post('/auth/refresh', { refreshToken: third });
       expect(stillValid.status).toBe(401);
+    });
+
+    it('lets a phone that lost the reply try again hours later, more than once', async () => {
+      const first = await signUp();
+      await post('/auth/refresh', { refreshToken: first });
+      await agePastGrace();
+      await post('/auth/refresh', { refreshToken: first });
+      await agePastGrace();
+      const received = await post('/auth/refresh', { refreshToken: first });
+      expect(received.status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: received.body!.refreshToken })).status).toBe(200);
+    });
+
+    it('ends the session for both when a stolen old token is used before the real one', async () => {
+      const first = await signUp();
+      const real = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await agePastGrace();
+      const thief = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      expect((await post('/auth/refresh', { refreshToken: real })).status).toBe(401);
+      expect((await post('/auth/refresh', { refreshToken: thief })).status).toBe(401);
     });
 
     it('lets a phone that lost the reply to a refresh try again straight away', async () => {
@@ -160,6 +182,17 @@ suite('auth routes', () => {
       // Neither copy is a sign of theft yet, so both still work.
       expect((await post('/auth/refresh', { refreshToken: retry.body!.refreshToken })).status).toBe(200);
       expect((await post('/auth/refresh', { refreshToken: lost })).status).toBe(200);
+    });
+
+    it('does not let an unused leftover token excuse a later replay', async () => {
+      const first = await signUp();
+      // Two copies of one request leave two new tokens; the phone keeps one of them.
+      const kept = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/refresh', { refreshToken: first });
+      const current = (await post('/auth/refresh', { refreshToken: kept })).body!.refreshToken as string;
+      await agePastGrace();
+      expect((await post('/auth/refresh', { refreshToken: first })).status).toBe(401);
+      expect((await post('/auth/refresh', { refreshToken: current })).status).toBe(401);
     });
 
     it('survives two refreshes sent at the same moment', async () => {

@@ -280,10 +280,15 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
   const send = (token: string) =>
     exchange(path, { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: `Bearer ${token}` } });
 
+  const startedIn = sessionNumber;
   const live = peekAccessToken();
   let response = await send(live ?? (await refreshSession()).accessToken);
 
-  if (response.status === 401) response = await send((await refreshSession()).accessToken);
+  if (response.status === 401) {
+    // Never retried as whoever signed in while it was on its way.
+    if (sessionNumber !== startedIn) throw new ApiError('unauthorized', 'Sign in to continue.', 401);
+    response = await send((await refreshSession()).accessToken);
+  }
 
   return parse<T>(response);
 }

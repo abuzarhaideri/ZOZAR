@@ -14,7 +14,9 @@ import android.os.Build
 import android.os.IBinder
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicInteger
 
 class ZoZarAlarmService : Service() {
   private var player: MediaPlayer? = null
@@ -30,15 +32,26 @@ class ZoZarAlarmService : Service() {
     @Volatile var running = false
       private set
 
+    /** Starts Android has accepted but not yet delivered to onStartCommand. */
+    private val undelivered = AtomicInteger()
+
     fun start(context: Context, alarmId: String) {
       running = true
+      undelivered.incrementAndGet()
       val intent = Intent(context, ZoZarAlarmService::class.java).putExtra(AlarmScheduler.EXTRA_ALARM_ID, alarmId)
       try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent) else context.startService(intent)
       } catch (error: RuntimeException) {
         running = false
+        undelivered.decrementAndGet()
         throw error
       }
+    }
+
+    /** Stopping a service that has been started but has not yet shown its notification makes
+     * Android kill the app. A start still on its way finds nothing ringing and stops itself. */
+    fun stop(context: Context) {
+      if (undelivered.get() <= 0) context.stopService(Intent(context, ZoZarAlarmService::class.java))
     }
   }
 
@@ -60,7 +73,8 @@ class ZoZarAlarmService : Service() {
       // Switched off in the instant it fired. A service started this way must still show a
       // notification once, or Android kills the app.
       runCatching { startForeground(NOTIFICATION_ID, builder.build()) }
-      stopSelf()
+      delivered(intent)
+      stopSelf(startId)
       return START_NOT_STICKY
     }
     running = true
@@ -71,18 +85,29 @@ class ZoZarAlarmService : Service() {
       .setFullScreenIntent(AlarmScheduler.activityIntent(this, ring), true)
       .setContentIntent(AlarmScheduler.activityIntent(this, ring))
     runCatching { startForeground(NOTIFICATION_ID, builder.build()) }
+    delivered(intent)
     val id = ring.getString("alarmId")
     if (playingId != id) {
       playingId = id
       startSound(ring.optString("soundKey", "default"))
+      // While the phone is in use Android shows the full-screen notification as a small one.
+      // Opening the screen directly works when this app is the one in use, and is ignored
+      // otherwise.
+      runCatching { startActivity(AlarmScheduler.ringScreen(this, id)) }
     }
     return START_STICKY
+  }
+
+  /** Android's own restart after a kill arrives without an intent and was never counted. */
+  private fun delivered(intent: Intent?) {
+    if (intent != null) undelivered.updateAndGet { maxOf(0, it - 1) }
   }
 
   override fun onDestroy() {
     running = false
     playingId = null
     stopSound()
+    AlarmWakeLock.release()
     super.onDestroy()
   }
 
@@ -103,7 +128,8 @@ class ZoZarAlarmService : Service() {
   private fun startSound(soundKey: String) {
     stopSound()
     val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    // Android can refuse a volume change in Do Not Disturb. The alarm must sound regardless.
+    // Android can refuse a volume change in Do Not Disturb, by throwing. That must not stop
+    // the rest. (If alarms themselves are silenced there, see silencedByDoNotDisturb.)
     runCatching {
       if (audioManager.getStreamVolume(AudioManager.STREAM_ALARM) == 0) audioManager.setStreamVolume(AudioManager.STREAM_ALARM, (audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM) * 0.8).toInt(), 0)
     }
@@ -129,6 +155,7 @@ class ZoZarAlarmService : Service() {
     return try {
       next.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
       next.setDataSource(this, uri)
+      next.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
       next.isLooping = true
       next.setOnErrorListener { _, _, _ ->
         // Failed part-way through. Falling silent is the one thing it must not do.
@@ -139,6 +166,8 @@ class ZoZarAlarmService : Service() {
       next.prepare()
       next.start()
       player = next
+      // The player keeps the phone awake from here.
+      AlarmWakeLock.release()
       true
     } catch (error: Exception) {
       next.release()
@@ -157,6 +186,7 @@ class ZoZarAlarmService : Service() {
 
   @Suppress("DEPRECATION")
   private fun vibrate() {
+    runCatching { AlarmWakeLock.hold(this, 30 * 60_000L) }
     val alarm = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) vibrator()?.vibrate(VibrationEffect.createWaveform(VIBRATION, 0), alarm)
     else vibrator()?.vibrate(VIBRATION, 0, alarm)

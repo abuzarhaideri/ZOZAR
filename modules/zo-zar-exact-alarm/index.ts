@@ -9,6 +9,7 @@ export {
   getRingingAlarmIds,
   getScheduledAlarms,
   getStatus,
+  isSilencedByDoNotDisturb,
   openRingingAlarm,
   restoreAlarms,
   scheduleAlarm,

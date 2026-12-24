@@ -5,10 +5,12 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
   <uses-permission android:name="android.permission.VIBRATE" />
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
 
   <application>
     <!-- directBootAware: all four must work before the first unlock after a restart. -->
-    <activity android:name="expo.modules.zozarexactalarm.ZoZarAlarmActivity" android:directBootAware="true" android:excludeFromRecents="true" android:exported="false" android:launchMode="singleTask" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@style/ZoZarAlarmTheme" />
+    <!-- configChanges: turning the phone must not throw away a half-solved challenge. -->
+    <activity android:name="expo.modules.zozarexactalarm.ZoZarAlarmActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode" android:windowSoftInputMode="adjustResize" android:directBootAware="true" android:excludeFromRecents="true" android:exported="false" android:launchMode="singleTask" android:showWhenLocked="true" android:turnScreenOn="true" android:theme="@style/ZoZarAlarmTheme" />
     <service android:name="expo.modules.zozarexactalarm.ZoZarAlarmService" android:directBootAware="true" android:exported="false" android:foregroundServiceType="mediaPlayback" android:stopWithTask="false" />
     <receiver android:name="expo.modules.zozarexactalarm.ZoZarAlarmReceiver" android:directBootAware="true" android:exported="false" />
     <receiver android:name="expo.modules.zozarexactalarm.ZoZarBootReceiver" android:directBootAware="true" android:exported="true">

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 
 import { Touchable } from '@/components/motion';
 import { PrimaryButton, Screen, TextField, useZOZARTheme } from '@/components/zo-zar-ui';
@@ -11,7 +11,7 @@ import { ZozarMark } from '@/components/zozar-mark';
 export default function SignInScreen() {
   const { theme } = useZOZARTheme();
   const local = useMemo(() => makeStyles(theme), [theme]);
-  const { signIn, hydrationError } = useZOZARStore();
+  const { signIn, hydrationError, session } = useZOZARStore();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +23,6 @@ export default function SignInScreen() {
       setError(null);
       setBusy(true);
       await signIn(email, password);
-      router.replace('/' as never);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to sign in. Check your email and password.');
     } finally {
@@ -32,6 +31,9 @@ export default function SignInScreen() {
   }
 
   const message = error || hydrationError;
+
+  // Signed in just now, or restored once a connection came back.
+  if (session) return <Redirect href={'/' as never} />;
 
   return (
     <Screen bottomInset>
