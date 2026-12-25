@@ -119,6 +119,9 @@ suite('worker tasks', () => {
     return response.body.wakePlan.id as string;
   }
 
+  /** A date that is still to come whenever this runs. */
+  const tomorrow = () => new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+
   /** Drags the queued occurrence into the past so its grace period has lapsed. */
   async function makeOverdue(planId: string, graceMinutes = 10) {
     await getDatabase()
@@ -160,7 +163,7 @@ suite('worker tasks', () => {
 
     it('deactivates a one-time plan whose moment has passed', async () => {
       // Otherwise it would be reconsidered on every pass, forever.
-      const planId = await createPlan({ scheduleType: 'once', scheduledDate: '2026-12-25' });
+      const planId = await createPlan({ scheduleType: 'once', scheduledDate: tomorrow() });
       await getDatabase()
         .update(schema.wakePlans)
         .set({ scheduledDate: '2020-01-01' })
@@ -173,6 +176,23 @@ suite('worker tasks', () => {
         .from(schema.wakePlans)
         .where(eq(schema.wakePlans.id, planId));
       expect(plan?.isActive).toBe(false);
+    });
+
+    it('leaves a one-time alarm on while its snoozed ring is still to come', async () => {
+      const planId = await createPlan({ scheduleType: 'once', scheduledDate: tomorrow() });
+      await getDatabase().update(schema.wakePlans).set({ scheduledDate: '2020-01-01' }).where(eq(schema.wakePlans.id, planId));
+      const setStatus = (status: 'ringing' | 'missed') =>
+        getDatabase().update(schema.wakeOccurrences).set({ status }).where(eq(schema.wakeOccurrences.wakePlanId, planId));
+      const isActive = async () =>
+        (await getDatabase().select({ on: schema.wakePlans.isActive }).from(schema.wakePlans).where(eq(schema.wakePlans.id, planId)))[0]?.on;
+
+      await setStatus('ringing');
+      await materialiseOccurrences();
+      expect(await isActive()).toBe(true);
+
+      await setStatus('missed');
+      await materialiseOccurrences();
+      expect(await isActive()).toBe(false);
     });
 
     it('is idempotent across runs', async () => {
@@ -244,6 +264,46 @@ suite('worker tasks', () => {
       expect(await getDatabase().select().from(schema.notificationJobs)).toHaveLength(0);
     });
 
+    it('stops reporting someone who signed out, and starts again when they return', async () => {
+      const connectionId = await connect();
+      const planId = await createPlan({ connectionId });
+      const credentials = JSON.stringify({ email: 'asha@example.com', password: 'a-sufficiently-long-password' });
+      const { body } = await request('/auth/sign-in', { method: 'POST', body: credentials });
+      // Signing out of one phone changes nothing while another is signed in.
+      await request('/auth/sign-out', { method: 'POST', body: JSON.stringify({ refreshToken: body.refreshToken }) });
+      await makeOverdue(planId);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 1 });
+      expect((await materialiseOccurrences()).queued).toBe(1);
+
+      await getDatabase().update(schema.refreshTokens).set({ revokedAt: new Date() });
+      await getDatabase().delete(schema.notificationJobs);
+      await getDatabase()
+        .update(schema.wakeOccurrences)
+        .set({ scheduledFor: new Date(Date.now() - 20 * 60_000) })
+        .where(eq(schema.wakeOccurrences.status, 'scheduled'));
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 0 });
+      expect((await materialiseOccurrences()).plansConsidered).toBe(0);
+      expect(await getDatabase().select().from(schema.notificationJobs)).toHaveLength(0);
+
+      await request('/auth/sign-in', { method: 'POST', body: credentials });
+      expect((await materialiseOccurrences()).queued).toBe(1);
+    });
+
+    it('stops reporting a phone not heard from in a week, but not one silent for days', async () => {
+      const connectionId = await connect();
+      const heardFrom = (daysAgo: number) =>
+        getDatabase().update(schema.refreshTokens).set({ createdAt: new Date(Date.now() - daysAgo * 86_400_000) });
+      const first = await createPlan({ connectionId });
+      await makeOverdue(first);
+      await heardFrom(8);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 0 });
+
+      const second = await createPlan({ connectionId, localTime: '07:10' });
+      await makeOverdue(second);
+      await heardFrom(6);
+      expect(await escalateMissedWakes()).toMatchObject({ escalated: 1, notified: 1 });
+    });
+
     it('does not notify a revoked trusted person', async () => {
       const connectionId = await connect();
       const planId = await createPlan({ connectionId });
@@ -290,6 +350,29 @@ suite('worker tasks', () => {
         .set({ scheduledFor: new Date(Date.now() - 3 * 60_000), graceMinutes: 1 })
         .where(eq(schema.wakeOccurrences.wakePlanId, planId));
 
+      expect((await escalateMissedWakes()).escalated).toBe(1);
+    });
+
+    it('waits out a snooze before escalating, and still escalates after it', async () => {
+      const connectionId = await connect();
+      const planId = await createPlan({ connectionId, graceMinutes: 5 });
+      const set = (minutesSinceDue: number, minutesSinceSnooze: number) =>
+        getDatabase()
+          .update(schema.wakeOccurrences)
+          .set({
+            status: 'ringing',
+            graceMinutes: 5,
+            scheduledFor: new Date(Date.now() - minutesSinceDue * 60_000),
+            triggeredAt: new Date(Date.now() - minutesSinceSnooze * 60_000),
+          })
+          .where(eq(schema.wakeOccurrences.wakePlanId, planId));
+
+      // Due 7 minutes ago with 5 of grace, but snoozed 6 minutes ago: it rang again only
+      // a minute ago, so nobody should have been told yet.
+      await set(7, 6);
+      expect((await escalateMissedWakes()).escalated).toBe(0);
+
+      await set(13, 11);
       expect((await escalateMissedWakes()).escalated).toBe(1);
     });
 

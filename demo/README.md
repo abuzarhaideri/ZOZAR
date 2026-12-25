@@ -6,12 +6,11 @@ This is a self-contained, static portfolio demo. It has no build step and does n
 
 Open `index.html` in a browser, or serve this directory with any static file server.
 
-## Publish on GitHub Pages
+## Publishing
 
-The repository includes a workflow that publishes this directory whenever `main` receives a change under `demo/`.
+`.github/workflows/demo-pages.yml` publishes this folder to
+https://abuzarhaideri.github.io/ZOZAR/ whenever `main` receives a change to it. It can also be
+run by hand from the Actions tab.
 
-1. In the repository, open **Settings → Pages** and choose **GitHub Actions** as the build and deployment source.
-2. Merge the demo and workflow into `main` (or run **Publish interactive demo** from the Actions tab).
-3. After the workflow succeeds, GitHub Pages will show the public URL. For this repository it is expected to be `https://abuzarhaideri.github.io/ZOZAR/`.
-
-The source project and the Android app's deployment remain independent of this static demo.
+The download button points at the newest GitHub release, so every release needs a file named
+`zozar.apk`.

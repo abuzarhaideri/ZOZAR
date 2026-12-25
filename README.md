@@ -1,142 +1,145 @@
 # ZO-ZAR
 
 [![CI](https://github.com/abuzarhaideri/ZOZAR/actions/workflows/ci.yml/badge.svg)](https://github.com/abuzarhaideri/ZOZAR/actions/workflows/ci.yml)
-![Expo SDK 57](https://img.shields.io/badge/Expo-SDK%2057-1C1C19)
+![Version 1.1.0](https://img.shields.io/badge/version-1.1.0-E7BB72)
 ![Android](https://img.shields.io/badge/platform-Android-E7BB72)
-![Tests](https://img.shields.io/badge/server%20tests-291%20passing-2D5E2A)
+![Expo SDK 57](https://img.shields.io/badge/Expo-SDK%2057-1C1C19)
+![Tests](https://img.shields.io/badge/server%20tests-358%20passing-2D5E2A)
 
-**An alarm app for people who sleep through alarms.** You set the time you need to be up
-and choose someone you trust. If you don't confirm you're awake within your grace period,
-they're told — so oversleeping stops being something only you find out about.
+**An Android alarm for people who sleep through alarms.** It rings over the lock screen
+and keeps ringing until you solve a short challenge. You can also choose someone you
+trust, so that sleeping through an alarm is no longer something only you find out about.
+
+**[Try the interactive preview](https://abuzarhaideri.github.io/ZOZAR/)** ·
+**[Download the Android app](https://github.com/abuzarhaideri/ZOZAR/releases/latest/download/zozar.apk)**
+
+<sub>The preview is a small simulation, not the app itself. The screenshots show the app's own
+screens running in a browser, with made-up people.</sub>
 
 | Wake (dark) | Wake (light) | Bedtime | Wake streak | Practise a challenge | People |
 | --- | --- | --- | --- | --- | --- |
-| ![Wake tab in dark mode](docs/screenshots/wake-dark.png) | ![Wake tab in light mode](docs/screenshots/wake-light.png) | ![Bedtime screen](docs/screenshots/bedtime-dark.png) | ![Profile with a five-day wake streak](docs/screenshots/profile-streak-dark.png) | ![Practising a medium challenge](docs/screenshots/practice-light.png) | ![People tab](docs/screenshots/people-light.png) |
+| ![Wake tab in dark mode](docs/screenshots/wake-dark.png) | ![Wake tab in light mode](docs/screenshots/wake-light.png) | ![Bedtime screen](docs/screenshots/bedtime-dark.png) | ![Account screen with a wake streak](docs/screenshots/profile-streak-dark.png) | ![Practising a medium challenge](docs/screenshots/practice-light.png) | ![People tab](docs/screenshots/people-light.png) |
 
 ## What it does
 
-- **Rings exactly on time.** Alarms go through a project-local native Android module
-  (`modules/zo-zar-exact-alarm`): exact alarms, a full-screen activity over the lock
-  screen, through Doze and across reboots.
-- **Makes you prove you're awake.** Stopping an alarm means solving a challenge — Easy,
-  Medium or Hard — and any level can be practised from the alarm editor first.
-- **Tells someone if you don't.** Pick a trusted person; if the grace period lapses
-  without a confirmation, they get a push notification. Invitations are explicit, and a
-  pending invitation is never shown as protection.
-- **Keeps you company.** Chat and voice notes with your circle, a wind-down screen at
-  bedtime, commitments you need to be up for, and a streak of days you woke up on time.
+- **Rings on time.** Alarms are set with Android's own alarm clock service by a native
+  module written for this project. They ring with the phone locked and the app closed, and
+  are set again after a restart.
+- **Makes you prove you're awake.** Stopping an alarm means solving an Easy, Medium or
+  Hard challenge. You can practise any level first.
+- **Works without internet.** Alarms live on the phone. If you wake up offline, the app
+  sends your confirmation when the connection returns.
+- **Lets someone look out for you.** Invite a person you trust and choose them for an
+  alarm. A pending invitation is never shown as protection.
+- **Keeps the small things together.** Chat with your circle, a quiet bedtime screen, the
+  commitments you need to be up for, and a streak of mornings you got up on time.
+
+## Install it
+
+You need an Android phone and a few minutes.
+
+1. On the phone, open the
+   [download link](https://github.com/abuzarhaideri/ZOZAR/releases/latest/download/zozar.apk).
+   It is about 115 MB.
+2. Android asks before installing an app from outside the Play Store. Allow it for the
+   browser you used.
+3. Create an account, then follow the permissions screen. Alarms need notifications,
+   exact alarms and full-screen alarms.
+4. Set an alarm a few minutes ahead and lock the phone, to see it ring before you rely
+   on it.
+
+Some phone makers stop apps in the background. If yours has a battery setting for each
+app, set ZO-ZAR to unrestricted.
+
+## Where it stands
+
+| Area | State |
+| --- | --- |
+| Alarms, snooze, challenges | Working. Checked on a real phone: ringing while locked, snooze, after a restart without unlocking, and with the app swiped away |
+| Accounts, invitations, chat, streak | Working on the live server |
+| Telling your trusted person about a missed alarm | Built and tested, **not switched on yet**. The scheduled job that spots missed alarms has not been set up on the live server |
+| Push notifications to another phone | Not included. Missed alarms and messages appear when the other person opens the app |
+| Voice messages, photos, password reset | Not included |
+| iPhone app, Play Store listing | Not included |
+
+The server and database run on free plans. The database switches itself off after a long
+quiet spell, and signing in fails until it is switched back on. Alarms already on a phone
+still ring.
 
 ## Design
 
 The visual direction is **Hearth**: an alarm should feel like a familiar object beside the
-bed. Night is a dark olive-charcoal, day a warm limestone, and a single gold accent is
-reserved for primary actions and selection.
+bed. Night is a dark olive-charcoal, day a warm limestone, and gold is kept for the main
+action and the current selection.
 
-- **The dial is a real clock face.** Its gold arc runs from where the hour hand is now to
-  where the alarm sits, so "how long until I wake" is a shape you read at a glance. Tap
-  to edit; turn it like a knob to nudge the time in five-minute steps.
-- **Accessible by construction.** The palette's foreground/background pairings — 28 per
-  theme, 56 in all — are checked against WCAG contrast in CI (`npm run verify:contrast`).
-  Every gesture has a TalkBack equivalent; Reduce Motion stills the two ambient surfaces;
-  times follow the phone's locale, 12- or 24-hour.
-- **One-tap appearance.** A sun/moon toggle in the header switches dark and light; a long
-  press returns to following the device.
+- **The dial is a real clock face.** Its gold arc runs from now to the alarm, so you can
+  see how long you have. Tap it to edit, or turn it to change the time in five-minute
+  steps.
+- **Accessible.** All 56 foreground and background pairs are checked for contrast in CI.
+  Gestures have a TalkBack equivalent, Reduce Motion is respected, and times follow the
+  phone's 12- or 24-hour setting.
+- **Light and dark.** One tap in the header switches. A long press follows the phone again.
 
-## Architecture
+## How it works
 
 ```mermaid
-flowchart TB
-  App["Your phone<br/>Expo app + native alarm module"]
-  subgraph AWS["AWS, provisioned with CDK"]
-    HTTP["API Gateway<br/>HTTP API"]
-    WSG["API Gateway<br/>WebSocket"]
-    S3[("S3<br/>voice notes, photos")]
-    EB["EventBridge<br/>every 5 min"]
-    API["API Lambda<br/>Hono, Node 22"]
-    WS["WebSocket<br/>Lambda"]
-    Worker["Worker Lambda<br/>escalate missed wakes"]
+flowchart LR
+  subgraph Phone["Your phone"]
+    App["Expo app<br/>React Native"]
+    Alarm["Native alarm module<br/>Kotlin, AlarmManager"]
   end
-  DB[("Aiven PostgreSQL")]
-  FCM["Firebase Cloud Messaging"]
+  subgraph Catalyst["Zoho Catalyst AppSail"]
+    API["API<br/>Hono, Node 22"]
+  end
+  DB[("Aiven<br/>PostgreSQL")]
   Friend["Trusted person's phone"]
+  Cron["Scheduled job<br/>not set up yet"]
 
-  App --> HTTP --> API --> DB
-  App --> WSG --> WS --> DB
-  App -- presigned upload --> S3
-  EB --> Worker --> DB
-  Worker --> FCM --> Friend
+  App <--> Alarm
+  App <-->|HTTPS| API <--> DB
+  Friend <-->|HTTPS| API
+  Cron -.-> API
 ```
 
-Every five minutes the worker turns upcoming alarms into scheduled occurrences, marks
-unconfirmed ones as missed once their grace period lapses, and queues a push to the
-trusted person. Secrets — the database URL and CA certificate, the JWT signing key and the
-Firebase service account — live in SSM Parameter Store and are read by each Lambda at cold
-start, never placed in environment variables or the CloudFormation template.
+The phone owns the alarm. The server never makes a phone ring. It keeps the alarms, the
+circle, the messages and the record of each morning, so that another phone can see them.
 
-**The interesting constraint.** Aiven's free PostgreSQL plan allows 20 connections and has
-no PgBouncer, and RDS Proxy can't front a database outside AWS. Lambda holds a connection
-per warm container, so the stack runs on an explicit connection budget: every function
-uses a `pg` pool of `max: 1` with a reserved-concurrency ceiling — API 8, WebSocket 4,
-worker 1 — leaving headroom for migrations and Aiven's own management. The Lambdas also
-run outside a VPC, because the NAT gateway a VPC needs would cost more per month than the
-rest of the stack combined. The full reasoning is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains the choices. A few worth reading
+about:
 
-### Engineering notes
+- **A budget of 20 database connections.** The free PostgreSQL plan allows no more, so the
+  server runs at most five instances with three connections each, which leaves five free.
+- **Sign-in built from scratch.** Passwords are hashed with scrypt. Access tokens last 15
+  minutes. Refresh tokens are stored hashed and replaced on every use, and reusing an old
+  one signs out that whole session.
+- **Permissions in one place.** Every rule about who may see what is a pure function in
+  `server/src/domain/authz.ts`. Strangers get a 404, so they can't learn that something
+  exists.
+- **Time zones done properly.** A 7:00 alarm stays at 7:00 local time when the clocks
+  change.
 
-- **291 server tests** run against a real PostgreSQL 17 in CI, not mocks. Migrations are
-  applied to an empty database and re-applied to prove they are idempotent before the
-  tests run.
-- **Auth is self-built and conservative:** scrypt password hashing, 15-minute JWT access
-  tokens, and opaque refresh tokens stored hashed and rotated on every use. Replaying a
-  rotated token revokes the whole token family. Sessions last until 60 days pass without
-  activity.
-- **Authorization is pure functions** (`server/src/domain/authz.ts`). Callers who aren't
-  a party to a resource get 404 rather than 403, so its existence never leaks; 403 is
-  reserved for parties who already know it exists.
-- **Recurrence is timezone-correct.** Wake times are computed in the plan's own timezone,
-  so a 07:00 alarm in Asia/Kolkata doesn't fire 5.5 hours late on a UTC server, and a
-  07:00 alarm stays at 07:00 local across daylight-saving changes instead of drifting by
-  an hour.
-- **Deploys are set up for GitHub OIDC**, not stored AWS keys, with the role's trust
-  policy pinned to the repository's `production` environment by exact match.
-- **`main` is protected:** changes land by pull request, and all three checks — server
-  tests, infrastructure synth, app typecheck — must pass.
-
-## Status
-
-| Area | State |
-| --- | --- |
-| Android app, Hearth design, both themes | Done |
-| Native exact-alarm module | Done; compiles in EAS builds |
-| API, auth, authorization, wake scheduling, chat, uploads | Done, 291 tests passing |
-| WebSocket realtime and scheduled worker | Done, tested |
-| AWS CDK infrastructure | Done; synthesises 34 AWS resources |
-| CI on every pull request | Done |
-| Deployment to AWS | Paused — the deploy job is switched off until AWS is provisioned |
-
-While deployment is paused, the app runs on an on-device store: accounts, alarms and the
-streak persist on the phone, but a trusted person can't actually be notified and chat
-can't reach other phones. Both need the live backend. Turning deploys on one repository
-variable once [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) is done.
-
-## Running it
+## Run it yourself
 
 ### App
 
 ```bash
 npm install
-npx expo start --go        # opens in Expo Go; real alarms need a build
+npx expo start --go
 ```
 
-Expo Go doesn't include the native alarm module, so the app opens but can't schedule
-alarms there. For the real thing, build an installable APK:
+Expo Go does not include the alarm module, so alarms can't ring there. For those, build
+an app you can install:
 
 ```bash
 npx eas-cli build --platform android --profile preview
 ```
 
+Without `EXPO_PUBLIC_API_URL`, the app keeps everything on the phone. To use a server, put
+its address in `.env.local`.
+
 ### Server
+
+The tests empty the database they use, so never point `DATABASE_URL` at a real one.
 
 ```bash
 cd server
@@ -146,44 +149,31 @@ docker run -d --name zozar-pg -e POSTGRES_USER=zozar -e POSTGRES_PASSWORD=zozar 
 
 export DATABASE_URL='postgres://zozar:zozar@localhost:5432/zozar_test?sslmode=disable'
 export JWT_SECRET="$(openssl rand -base64 48)"
-npm test          # applies migrations itself, then runs all 291 tests
+npm test
 ```
 
-Never point `DATABASE_URL` at a real database: the tests truncate tables.
-
-### Infrastructure
+### Checks
 
 ```bash
-cd infra
-npm install
-npx cdk synth
+npm run typecheck
+npm run test:alarms
+npm run verify:contrast
 ```
 
-Schema changes are generated from the Drizzle schema and committed, so the SQL that CI
-validates is the SQL that runs in production:
+CI runs these on every pull request. It also runs the server tests against a real
+PostgreSQL 17, and builds and starts the bundle that gets deployed.
 
-```bash
-cd server
-npm run db:generate -- --name=what_changed
-npm run db:migrate
-```
-
-## Layout
+## What's where
 
 ```
-src/        Expo app. Routes under src/app/ (Expo Router); theme in src/constants/theme.ts.
-modules/    Native Android exact-alarm module (Kotlin).
-assets/     App icon, splash images and alarm sounds.
-server/     API, WebSocket and worker Lambdas, with tests. Independent npm project.
-infra/      AWS CDK app. Independent npm project.
-scripts/    Contrast verification, one-time AWS bootstrap, and legacy Appwrite tools.
-docs/       Architecture, deployment runbook, screenshots.
-supabase/   Legacy schema from before the move to AWS; not used.
+src/        The app. Screens are in src/app/, colours in src/constants/theme.ts.
+modules/    The native Android alarm module, in Kotlin.
+server/     The API, its database schema and its tests. A separate npm project.
+tests/      Tests for the app's alarm rules.
+scripts/    Server bundle, live server check and contrast check.
+demo/       The interactive preview published on GitHub Pages.
+docs/       Architecture, deployment and project status.
 ```
-
-`server/` and `infra/` are deliberately not npm workspaces: Metro watches the repository
-root, and hoisted server dependencies would leak into the app's bundle.
-`metro.config.js` blocks both.
 
 ## Licence
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 
@@ -25,9 +25,13 @@ export default function SignUpScreen() {
   const [error, setError] = useState<string | null>(null);
   const [confirmationSent, setConfirmationSent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const running = useRef(false);
   const [showPassword, setShowPassword] = useState(false);
 
   async function handleSignUp() {
+    // The keyboard's Go key can be pressed again while the button is disabled.
+    if (running.current) return;
+    running.current = true;
     try {
       setError(null);
       setBusy(true);
@@ -40,6 +44,7 @@ export default function SignUpScreen() {
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Unable to create your account.');
     } finally {
+      running.current = false;
       setBusy(false);
     }
   }
@@ -63,7 +68,7 @@ export default function SignUpScreen() {
     );
   }
 
-  const passwordShort = password.length > 0 && password.length < 8;
+  const passwordShort = password.length > 0 && password.length < 12;
 
   return (
     <Screen bottomInset>
@@ -105,7 +110,7 @@ export default function SignUpScreen() {
         label="Password"
         value={password}
         onChangeText={setPassword}
-        placeholder="At least 8 characters"
+        placeholder="At least 12 characters"
         secureTextEntry={!showPassword}
         autoCapitalize="none"
         autoCorrect={false}
@@ -115,11 +120,10 @@ export default function SignUpScreen() {
         onSubmitEditing={() => void handleSignUp()}
       />
       {/* A neutral hint, not an error: a password being typed is not yet wrong. */}
-      {passwordShort ? (
-        <Text style={local.hint}>
-          {`${8 - password.length} more ${8 - password.length === 1 ? 'character' : 'characters'} needed.`}
-        </Text>
-      ) : null}
+      <Text style={local.hint}>
+        {passwordShort ? `${12 - password.length} more ${12 - password.length === 1 ? 'character' : 'characters'} needed. ` : ''}
+        Keep it somewhere safe. ZO-ZAR cannot reset a forgotten password.
+      </Text>
       <Touchable
         accessibilityRole="button"
         accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
@@ -142,7 +146,7 @@ export default function SignUpScreen() {
         <PrimaryButton
           label="Create account"
           onPress={() => void handleSignUp()}
-          disabled={!name.trim() || !email.includes('@') || password.length < 8}
+          disabled={!name.trim() || !email.includes('@') || password.length < 12}
           busy={busy}
         />
       </View>

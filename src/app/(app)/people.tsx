@@ -1,7 +1,8 @@
-import { router, useFocusEffect } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { router } from 'expo-router';
+import { useMemo, useState } from 'react';
+import { Share, StyleSheet, Text, View } from 'react-native';
 
+import { MissedWakeRows } from '@/components/missed-wake-rows';
 import { Touchable, announce } from '@/components/motion';
 import { useZOZARStore, type ChatMessage, type CircleMember } from '@/components/zo-zar-store';
 import {
@@ -18,6 +19,8 @@ import {
   useZOZARTheme,
 } from '@/components/zo-zar-ui';
 import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { useWhileVisible } from '@/hooks/use-while-visible';
+import { invitationMessage } from '@/lib/missed-wakes';
 
 /**
  * People, in Hearth.
@@ -25,6 +28,10 @@ import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
  * The relationship comes before the management. The screen opens with a note from the
  * first person who has agreed to look out for you: their latest message if there is one,
  * or a plain prompt to write to them if there is not. It never invents a message.
+ *
+ * Above it, any alarm that someone in the circle has not answered. ZO-ZAR has no push
+ * provider, so this screen and Wake are the only places a trusted person finds out, and
+ * nothing here may suggest that a notification will arrive.
  *
  * Below it, the circle as rows. Each state reads differently, because a letter alone must
  * never suggest that protection is on:
@@ -34,11 +41,15 @@ import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
  * - Asked you: two literal text actions, "I'll do it" and "Not me".
  * - Invited by you: an envelope, not their initial, and says it is waiting.
  *
- * Inviting is one quiet button that opens the email field in place, with a literal
- * "Send invitation" as the single primary action.
+ * Inviting is one quiet button that opens the email field in place. ZO-ZAR does not email
+ * anyone, so the primary action saves the invitation and opens Android's share sheet: the
+ * person hears about it from you, in whatever app you already talk in.
  */
 
 const MAX_CIRCLE = 3;
+
+/** How long a new note can take to appear while this screen is open. */
+const CHECK_EVERY_MS = 30_000;
 
 type Note =
   | { state: 'loading'; memberId: string | null }
@@ -52,7 +63,7 @@ function firstName(name: string) {
 export default function PeopleRoute() {
   const { theme } = useZOZARTheme();
   const local = useMemo(() => makeStyles(theme), [theme]);
-  const { members, repository, addMember, respondToInvitation, removeMember } = useZOZARStore();
+  const { members, repository, addMember, refreshCircle, respondToInvitation, removeMember } = useZOZARStore();
 
   const [inviteOpen, setInviteOpen] = useState(false);
   const [email, setEmail] = useState('');
@@ -72,38 +83,23 @@ export default function PeopleRoute() {
 
   // Read the first accepted person's thread for the note card. This reads the repository
   // directly rather than through loadMessages, because the store keeps one shared message
-  // list for whichever chat is open and the note must not overwrite it. One request per
-  // focus; failure falls back to the prompt rather than an error, since the card is a
-  // greeting, not a status.
-  useFocusEffect(
-    useCallback(() => {
-      if (!noteMemberId) return undefined;
-      let active = true;
-      // Keep a message already shown for this same person while it refreshes; anything
-      // read for a different person is dropped, so their words never sit under this name.
-      setNote((current) =>
-        current.state === 'message' && current.memberId === noteMemberId
-          ? current
-          : { state: 'loading', memberId: noteMemberId },
-      );
-      repository
-        .listMessages(noteMemberId)
-        .then((items) => {
-          if (!active) return;
-          const latest = [...items].reverse().find((item) => item.author === 'them' && item.kind !== 'system');
-          setNote(
-            latest
-              ? { state: 'message', memberId: noteMemberId, message: latest }
-              : { state: 'empty', memberId: noteMemberId },
-          );
-        })
-        .catch(() => {
-          if (active) setNote({ state: 'empty', memberId: noteMemberId });
-        });
-      return () => {
-        active = false;
-      };
-    }, [noteMemberId, repository]),
+  // list for whichever chat is open and the note must not overwrite it. A failure keeps
+  // their message, or shows the prompt, rather than an error: the card is a greeting.
+  useWhileVisible(
+    async () => {
+      if (!noteMemberId) return;
+      const latest = await repository
+        .loadConversation(noteMemberId)
+        .then(({ messages }) => messages.findLast((item) => item.author === 'them' && item.kind !== 'system') ?? null)
+        .catch(() => undefined);
+      setNote((current) => {
+        if (latest) return { state: 'message', memberId: noteMemberId, message: latest };
+        if (latest === undefined && current.memberId === noteMemberId && current.state === 'message') return current;
+        return { state: 'empty', memberId: noteMemberId };
+      });
+    },
+    CHECK_EVERY_MS,
+    noteMemberId ?? '',
   );
 
   function openInvite() {
@@ -115,6 +111,12 @@ export default function PeopleRoute() {
     setInviteOpen(false);
     setEmail('');
     setInviteError(null);
+  }
+
+  /** Opens the share sheet. Closing it without choosing is fine: the invitation is saved,
+   * and "Tell them" on its row opens this again. */
+  async function tellThem(value: string) {
+    await Share.share({ message: invitationMessage(value) }).catch(() => undefined);
   }
 
   async function invite() {
@@ -130,12 +132,14 @@ export default function PeopleRoute() {
       await addMember(value);
       setEmail('');
       setInviteOpen(false);
-      announce(`Invitation sent to ${value}`);
+      announce(`Invitation for ${value} saved. Choose how to tell them.`);
     } catch (caught) {
-      setInviteError(caught instanceof Error ? caught.message : 'The invitation could not be sent.');
+      setInviteError(caught instanceof Error ? caught.message : 'The invitation could not be saved.');
+      return;
     } finally {
       setBusy(false);
     }
+    await tellThem(value);
   }
 
   async function act(member: CircleMember, action: 'accept' | 'decline' | 'remove') {
@@ -149,6 +153,8 @@ export default function PeopleRoute() {
       setConfirming(null);
     } catch (caught) {
       setMemberError(caught instanceof Error ? caught.message : 'That change could not be saved.');
+      // Often because the other person changed it first, so show where it stands now.
+      void refreshCircle().catch(() => undefined);
     } finally {
       setMemberBusy(null);
     }
@@ -168,10 +174,12 @@ export default function PeopleRoute() {
         </Text>
         <Text style={local.lede}>
           {accepted.length > 0
-            ? 'They hear about it only if you sleep through an alarm you link them to, and nothing else about your day.'
+            ? 'If you sleep through an alarm you link them to, they see it here when they open ZO-ZAR. They see nothing else about your day.'
             : 'Pick someone who would actually get up and check on you. Nothing is shared until they say yes.'}
         </Text>
       </View>
+
+      <MissedWakeRows />
 
       {noteMember ? (
         <View style={local.note}>
@@ -188,13 +196,9 @@ export default function PeopleRoute() {
           </View>
 
           {shownNote.state === 'message' ? (
-            shownNote.message.kind === 'voice' ? (
-              <Text style={local.notePrompt}>Sent you a voice message.</Text>
-            ) : (
-              <Text style={local.quote} numberOfLines={6}>
-                {`“${shownNote.message.body}”`}
-              </Text>
-            )
+            <Text style={local.quote} numberOfLines={6}>
+              {`“${shownNote.message.body}”`}
+            </Text>
           ) : shownNote.state === 'empty' ? (
             <Text style={local.notePrompt}>Say goodnight to {firstName(noteMember.name)}.</Text>
           ) : null}
@@ -223,18 +227,19 @@ export default function PeopleRoute() {
             <View key={member.id}>
               <HearthRow
                 title={member.name}
-                detail="Told if you sleep through an alarm linked to them"
+                detail="Can see if you sleep through an alarm linked to them"
+                whole
                 leading={<RowMark letter={deterministicAvatar(member.name)} active />}
                 onPress={() => router.push(`/chat/${member.id}` as never)}
                 onLongPress={() => setConfirming(member.id)}
-                accessibilityLabel={`${member.name}, told if you sleep through an alarm linked to them. Opens your conversation.`}
+                accessibilityLabel={`${member.name}, can see if you sleep through an alarm linked to them. Opens your conversation.`}
                 accessibilityHint="Actions menu has the option to remove them"
                 actions={[{ name: 'remove', label: `Remove ${member.name}`, run: () => setConfirming(member.id) }]}
               />
               {confirming === member.id ? (
                 <View style={local.confirm}>
                   <Text style={local.confirmText}>
-                    Remove {member.name}? They stop hearing about it when you sleep through.
+                    Remove {member.name}? You will no longer see each other’s missed alarms.
                   </Text>
                   <View style={local.actionRow}>
                     <Touchable
@@ -270,10 +275,12 @@ export default function PeopleRoute() {
                 detail="Not agreed yet"
                 leading={<RowMark icon={Icons.letter} />}
                 navigates={false}
+                last
               />
               {/* Outside the row so it is never cut off at large text sizes. */}
               <Text style={local.askBody}>
-                They want you to hear about it if they sleep through. You can say no.
+                They want you to check on them if they sleep through an alarm. You will see it here and on Wake
+                when you open ZO-ZAR. It cannot send you a notification. You can say no.
               </Text>
               <View style={local.actionRow}>
                 <Touchable
@@ -304,16 +311,13 @@ export default function PeopleRoute() {
 
           {outgoing.map((member) => (
             <View key={member.id}>
-              {/* Tapping opens the cancel choice too, so it is not reachable only by long press. */}
               <HearthRow
                 title={member.name}
-                detail="Invited, waiting for them to accept"
+                detail="Has not accepted yet, so cannot see your alarms"
+                whole
                 leading={<RowMark icon={Icons.letter} />}
                 navigates={false}
-                onPress={() => setConfirming(confirming === member.id ? null : member.id)}
-                onLongPress={() => setConfirming(member.id)}
-                accessibilityLabel={`${member.name}, invited, waiting for them to accept. Not looking out for you yet.`}
-                accessibilityHint="Opens the option to cancel this invitation"
+                last
               />
               {confirming === member.id ? (
                 <View style={local.confirm}>
@@ -341,7 +345,29 @@ export default function PeopleRoute() {
                     </Touchable>
                   </View>
                 </View>
-              ) : null}
+              ) : (
+                <View style={local.actionRow}>
+                  <Touchable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Tell ${member.name} about the invitation`}
+                    accessibilityHint="Opens your phone's share sheet"
+                    onPress={() => void tellThem(member.name)}
+                    rippleColor={theme.surfaceStrong}
+                    style={local.textAction}
+                  >
+                    <Text style={local.accentText}>Tell them</Text>
+                  </Touchable>
+                  <Touchable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Cancel the invitation to ${member.name}`}
+                    onPress={() => setConfirming(member.id)}
+                    rippleColor={theme.surfaceStrong}
+                    style={local.textAction}
+                  >
+                    <Text style={local.quietText}>Cancel invitation</Text>
+                  </Touchable>
+                </View>
+              )}
             </View>
           ))}
         </View>
@@ -350,8 +376,8 @@ export default function PeopleRoute() {
       <View style={local.inviteBlock}>
         {full ? (
           <Text style={local.hint}>
-            That is everyone. {MAX_CIRCLE} is the limit, so the people who hear about your mornings stay
-            people you would actually ask.
+            That is everyone. {MAX_CIRCLE} is the limit, so the people who can see your missed alarms
+            stay people you would actually ask.
           </Text>
         ) : inviteOpen ? (
           <View style={local.inviteForm}>
@@ -373,10 +399,11 @@ export default function PeopleRoute() {
               error={inviteError}
             />
             <Text style={local.hint}>
-              They need a ZO-ZAR account to accept. Nothing is shared until they say yes.
+              ZO-ZAR does not email them. Once the invitation is saved you choose an app to tell them in.
+              They need a ZO-ZAR account with this email to accept.
             </Text>
             <PrimaryButton
-              label="Send invitation"
+              label="Save and tell them"
               icon={Icons.send}
               busy={busy}
               disabled={!email.trim()}
@@ -406,7 +433,7 @@ export default function PeopleRoute() {
         <View style={local.emptyNote}>
           <Icon as={Icons.shield} size={IconSize.sm} color={theme.subtle} />
           <Text style={local.emptyText}>
-            Until someone accepts, nobody is told if you sleep through.
+            Until someone accepts, nobody can see if you sleep through.
           </Text>
         </View>
       ) : null}
@@ -441,7 +468,7 @@ const makeStyles = (theme: Theme) =>
     confirm: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.xs },
     confirmText: { ...Type.callout, color: theme.text },
     askBody: { ...Type.body, color: theme.textSecondary },
-    actionRow: { flexDirection: 'row', gap: Spacing.xl, paddingLeft: Spacing.xs },
+    actionRow: { flexDirection: 'row', flexWrap: 'wrap', columnGap: Spacing.xl, paddingLeft: Spacing.xs },
     textAction: { minHeight: 48, justifyContent: 'center', alignSelf: 'flex-start' },
     centered: { alignSelf: 'center' },
     accentText: { ...Type.action, color: theme.accent },

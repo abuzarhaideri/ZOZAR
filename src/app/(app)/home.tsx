@@ -4,6 +4,7 @@ import { StyleSheet, Switch, Text, View } from 'react-native';
 
 import { HearthDial } from '@/components/hearth-dial';
 import { Touchable, announce, webActiveThumb } from '@/components/motion';
+import { MissedWakeRows } from '@/components/missed-wake-rows';
 import { useZOZARStore, type Commitment, type WakePlan } from '@/components/zo-zar-store';
 import {
   BrandBar,
@@ -16,15 +17,14 @@ import {
   useZOZARTheme,
 } from '@/components/zo-zar-ui';
 import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { usePermissionErrorCleared } from '@/hooks/use-permission-error-cleared';
+import { isPermissionProblem, nextRing } from '@/lib/alarm-schedule';
 import {
   dayPart,
   describeDuration,
   displayTime,
   formatMinutes,
   longDate,
-  minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 
@@ -53,9 +53,9 @@ function validDate(iso: string | null | undefined): Date | null {
   return Number.isNaN(value.getTime()) ? null : value;
 }
 
-/** "Tomorrow's wake-up", only when the native occurrence says it is tomorrow. */
+/** "Tomorrow's wake-up", only when that is when this phone rings next. */
 function dialLabel(plan: WakePlan, now: Date) {
-  const next = validDate(plan.occurrenceScheduledFor);
+  const next = nextRing(plan, now);
   if (!next) return 'Next wake-up';
   if (dateKey(next) === dateKey(now)) return 'Today’s wake-up';
   const tomorrow = new Date(now);
@@ -64,20 +64,21 @@ function dialLabel(plan: WakePlan, now: Date) {
   return 'Next wake-up';
 }
 
-/**
- * Minutes until the plan's next ring, as planned rather than measured.
- *
- * Prefers the occurrence the server scheduled, which knows about weekdays and one-off
- * dates. Clock arithmetic is only right for a daily alarm, so a weekly or one-off alarm
- * with no occurrence yet gets no figure rather than a wrong one.
- */
+/** Minutes until the plan's next ring, as planned rather than measured. Worked out from the
+ * plan, as the phone does: the server's last answer may be about a ring that is over. */
 function minutesToRing(plan: WakePlan, now: Date): number | null {
-  const next = validDate(plan.occurrenceScheduledFor);
-  if (next && next.getTime() > now.getTime()) {
-    return Math.round((next.getTime() - now.getTime()) / 60000);
-  }
-  if (plan.scheduleType !== 'daily') return null;
-  return minutesUntil(minutesOf(plan.time), nowMinutes(now));
+  const next = nextRing(plan, now);
+  return next ? Math.round((next.getTime() - now.getTime()) / 60_000) : null;
+}
+
+/** Turning a one-time alarm to an hour already gone today means that hour tomorrow. */
+function movedDate(plan: WakePlan, minutes: number): { scheduledDate?: string } {
+  const time = formatMinutes(minutes);
+  if (plan.scheduleType !== 'once' || nextRing({ ...plan, time })) return {};
+  const next = nextRing({ ...plan, scheduleType: 'daily', time });
+  if (!next) return {};
+  const two = (value: number) => String(value).padStart(2, '0');
+  return { scheduledDate: `${next.getFullYear()}-${two(next.getMonth() + 1)}-${two(next.getDate())}` };
 }
 
 function commitmentWhen(item: Commitment, now: Date) {
@@ -98,6 +99,8 @@ export default function WakeHomeRoute() {
     deviceSchedule,
     members,
     hydrationError,
+    isHydrating,
+    alarmsKnown,
     toggleCommitment,
     toggleWakePlan,
     updateWakePlan,
@@ -118,6 +121,7 @@ export default function WakeHomeRoute() {
   const [heldId, setHeldId] = useState<string | null>(null);
   const [toggling, setToggling] = useState(false);
   const [toggleError, setToggleError] = useState<string | null>(null);
+  usePermissionErrorCleared(toggleError, () => setToggleError(null));
 
   // The hold only matters while the thumb is here. Once you leave, the dial goes back to
   // featuring the alarm that rings soonest.
@@ -131,15 +135,11 @@ export default function WakeHomeRoute() {
     if (held) return held;
     const active = real
       .filter((item) => item.status === 'Active')
-      .sort((a, b) => {
-        const left = validDate(a.occurrenceScheduledFor)?.getTime() ?? Number.MAX_SAFE_INTEGER;
-        const right = validDate(b.occurrenceScheduledFor)?.getTime() ?? Number.MAX_SAFE_INTEGER;
-        return left - right;
-      });
+      .sort((a, b) => (nextRing(a, now)?.getTime() ?? Infinity) - (nextRing(b, now)?.getTime() ?? Infinity));
     // With every alarm switched off, feature one of them as off rather than claiming
     // there is no alarm: the switch beside the dial is then one tap from turning it back on.
     return active[0] ?? real[0] ?? null;
-  }, [wakePlans, heldId]);
+  }, [wakePlans, heldId, now]);
 
   const enabled = plan?.status === 'Active';
   const device = plan ? deviceSchedule[plan.id] : undefined;
@@ -167,28 +167,29 @@ export default function WakeHomeRoute() {
   }, [commitments, now]);
 
   /**
-   * Who hears about a missed alarm. Only a person whose accepted connection is the one
+   * Who can see a missed alarm. Only a person whose accepted connection is the one
    * attached to this plan counts; an accepted person on a different alarm, or an
    * invitation still pending, is shown as exactly that.
    */
-  const linked = plan?.circleId ? members.find((member) => member.circleId === plan.circleId) : undefined;
-  const watcher = linked?.status === 'Accepted' ? linked : undefined;
-  const pendingWatcher = linked?.status === 'Pending' ? linked : undefined;
+  const watcher = plan?.circleId ? members.find((member) => member.circleId === plan.circleId) : undefined;
   const someoneAccepted = members.find((member) => member.status === 'Accepted');
+  const pendingWatcher = someoneAccepted ? undefined : members.find((member) => member.status === 'Pending' && member.relationship === 'outgoing');
 
   const firstName = (userName || '').trim().split(/\s+/)[0];
   const part = dayPart(now.getHours());
 
   const heading = (() => {
+    if (!plan && !alarmsKnown) return hydrationError && !isHydrating ? 'Your alarms did not load.' : 'Checking your alarms.';
     if (!plan) return part === 'morning' || part === 'afternoon' ? 'No alarm set yet.' : 'Nothing set for the morning.';
     if (!enabled) return 'This alarm is off.';
-    if (blocked) return 'This alarm can’t ring yet.';
+    if (blocked) return 'This alarm isn’t ready yet.';
     if (part === 'morning') return firstName ? `Good morning, ${firstName}.` : 'Good morning.';
     if (part === 'afternoon') return 'Plan a softer start.';
     return 'A softer start.';
   })();
 
   const subhead = (() => {
+    if (!plan && !alarmsKnown) return null;
     if (!plan) return 'Choose a time you need to be up, and someone to check on you if you sleep through it.';
     if (!enabled) return 'Turn it back on below, or tap the clock to change it.';
     return null;
@@ -208,11 +209,15 @@ export default function WakeHomeRoute() {
 
   async function moveWake(minutes: number) {
     if (!plan) return;
+    setToggleError(null);
     try {
-      await updateWakePlan(plan.id, { time: formatMinutes(minutes) });
-    } catch {
-      // The dial re-renders from the store, so a rejected turn settles back on the saved
-      // time. A toast here would interrupt a gesture that has already ended.
+      await updateWakePlan(plan.id, { time: formatMinutes(minutes), ...movedDate(plan, minutes) });
+    } catch (caught) {
+      // The dial settles back on the saved time, which on its own looks like a slip of the
+      // finger. Someone who believes they moved their alarm has to be told they did not.
+      const message = caught instanceof Error ? caught.message : 'That alarm could not be changed.';
+      setToggleError(message);
+      announce(message);
     }
   }
 
@@ -232,6 +237,10 @@ export default function WakeHomeRoute() {
     }
   }
 
+  // A change that just failed is what the person is looking at; a standing problem waits.
+  const problem = toggleError ?? (blocked ? device?.error ?? 'This phone could not set the alarm.' : null);
+  const problemTitle = blocked ? 'This alarm isn’t ready yet' : 'That did not change';
+
   const switchLabel = plan ? `Wake alarm at ${displayTime(plan.time)}` : 'Wake alarm';
 
   return (
@@ -250,14 +259,17 @@ export default function WakeHomeRoute() {
         <Touchable
           accessibilityRole="button"
           accessibilityLabel={`Your data did not load. ${hydrationError} Double tap to try again.`}
+          accessibilityState={{ busy: isHydrating }}
           onPress={() => void retryHydration()}
           rippleColor={theme.error}
           style={local.notice}
         >
           <Text style={local.noticeTitle}>Your data did not load</Text>
-          <Text style={local.noticeDetail}>{hydrationError} Tap to try again.</Text>
+          <Text style={local.noticeDetail}>{hydrationError} {isHydrating ? 'Trying again…' : 'Tap to try again.'}</Text>
         </Touchable>
       ) : null}
+
+      <MissedWakeRows unansweredOnly />
 
       <View style={local.dial}>
         <HearthDial
@@ -280,11 +292,11 @@ export default function WakeHomeRoute() {
                 : !enabled
                   ? 'This alarm is off.'
                   : blocked
-                    ? 'This alarm cannot ring yet.'
+                    ? 'This alarm is not ready yet.'
                     : 'This alarm is on.'
             }
           >
-            {until !== null ? `${describeDuration(until)} from now` : !enabled ? 'Off' : blocked ? 'Can’t ring yet' : 'On'}
+            {until !== null ? `${describeDuration(until)} from now` : !enabled ? 'Off' : blocked ? 'Not ready yet' : 'On'}
           </Text>
           <View style={local.switchTarget}>
             <Switch
@@ -302,25 +314,26 @@ export default function WakeHomeRoute() {
         </View>
       ) : null}
 
-      {blocked || toggleError ? (
+      {problem && isPermissionProblem(problem) ? (
         <Touchable
           accessibilityRole="button"
-          accessibilityLabel={`${blocked ? 'This alarm cannot ring.' : 'The alarm could not be changed.'} ${
-            (blocked ? device?.error : toggleError) ?? ''
-          } Double tap to review Android alarm permissions.`}
+          accessibilityLabel={`${problemTitle}. ${problem} Double tap to review Android alarm permissions.`}
           onPress={() => router.push('/permissions' as never)}
           rippleColor={theme.error}
           style={local.notice}
         >
-          <Text style={local.noticeTitle}>{blocked ? 'Android is blocking this alarm' : 'That did not change'}</Text>
-          <Text style={local.noticeDetail}>
-            {(blocked ? device?.error : toggleError) ?? 'Android has not allowed the alarm to be scheduled.'}
-          </Text>
+          <Text style={local.noticeTitle}>{problemTitle}</Text>
+          <Text style={local.noticeDetail}>{problem}</Text>
           <View style={local.noticeAction}>
             <Text style={local.noticeLink}>Review permissions</Text>
             <Icon as={Icons.chevronRight} size={IconSize.sm} color={theme.error} />
           </View>
         </Touchable>
+      ) : problem ? (
+        <View accessible accessibilityRole="alert" style={local.notice}>
+          <Text style={local.noticeTitle}>{problemTitle}</Text>
+          <Text style={local.noticeDetail}>{problem}</Text>
+        </View>
       ) : null}
 
       <View style={local.rows}>
@@ -350,11 +363,11 @@ export default function WakeHomeRoute() {
         ))}
 
         <HearthRow
-          title={shown.length ? 'See the days ahead' : 'Nothing planned for tomorrow'}
+          title={shown.length || !alarmsKnown ? 'See the days ahead' : 'Nothing planned for tomorrow'}
           detail={
             remaining
               ? `${remaining} more today and tomorrow`
-              : shown.length
+              : shown.length || !alarmsKnown
                 ? undefined
                 : 'Add something you need to be up for'
           }
@@ -366,7 +379,7 @@ export default function WakeHomeRoute() {
         {watcher ? (
           <HearthRow
             title={watcher.name}
-            detail="Hears about it if you sleep through"
+            detail="Can see in ZO-ZAR if you sleep through"
             leading={<RowMark letter={watcher.name.charAt(0).toLocaleUpperCase()} />}
             onPress={() => router.push(`/chat/${watcher.id}` as never)}
             accessibilityHint={`Opens your conversation with ${watcher.name}`}
@@ -374,7 +387,7 @@ export default function WakeHomeRoute() {
           />
         ) : pendingWatcher ? (
           <HearthRow
-            title="Nobody is watching this alarm yet"
+            title={plan ? 'Nobody is watching this alarm yet' : 'No trusted person yet'}
             detail={`${pendingWatcher.name} hasn’t accepted your invitation`}
             leading={<RowMark letter={pendingWatcher.name.charAt(0).toLocaleUpperCase()} />}
             onPress={() => router.push('/people' as never)}
@@ -384,7 +397,7 @@ export default function WakeHomeRoute() {
         ) : plan && someoneAccepted ? (
           <HearthRow
             title="Nobody is watching this alarm yet"
-            detail={`Choose ${someoneAccepted.name} in the alarm to have them told`}
+            detail={`Choose ${someoneAccepted.name} in the alarm so they can see if you miss it`}
             leading={<RowMark icon={Icons.shield} />}
             onPress={openAlarm}
             accessibilityHint="Opens your alarms"
@@ -399,7 +412,7 @@ export default function WakeHomeRoute() {
             accessibilityHint="Opens People"
             last
           />
-        ) : (
+        ) : !alarmsKnown ? null : (
           <HearthRow
             title={plan ? 'Nobody is watching this alarm yet' : 'No trusted person yet'}
             detail="Invite someone who can check on you"

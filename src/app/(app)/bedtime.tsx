@@ -1,20 +1,19 @@
 import { router } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { AppState, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { NightSky } from '@/components/night-sky';
+import { LOWEST_CREST, NightSky } from '@/components/night-sky';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { BackButton, Icon, Icons, SecondaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { nextRing } from '@/lib/alarm-schedule';
 import {
   MINUTES_PER_DAY,
   clockParts,
   describeDuration,
   longDate,
   minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 
@@ -39,7 +38,12 @@ export default function BedtimeRoute() {
   const { theme } = useZOZARTheme();
   const styles = useMemo(() => makeStyles(theme), [theme]);
   const { height } = useWindowDimensions();
-  const { wakePlans, deviceSchedule } = useZOZARStore();
+  const insets = useSafeAreaInsets();
+  // Measured, so the hills always end above the first line of text, however short the phone.
+  const [centerTop, setCenterTop] = useState<number | null>(null);
+  const [moonBottom, setMoonBottom] = useState<number | null>(null);
+  const copyTop = centerTop === null || moonBottom === null ? null : insets.top + centerTop + moonBottom + Spacing.sm;
+  const { wakePlans, deviceSchedule, alarmsKnown, isHydrating, hydrationError } = useZOZARStore();
 
   // The screen may be left open on the nightstand; keep "from now" honest by the minute.
   const [now, setNow] = useState(() => new Date());
@@ -58,39 +62,23 @@ export default function BedtimeRoute() {
   // Same choice as Wake: the soonest active plan.
   const wake = useMemo(() => {
     const active = wakePlans.filter((plan) => plan.status === 'Active' && !plan.isEmpty);
-    return (
-      [...active].sort((a, b) => {
-        const left = a.occurrenceScheduledFor ? new Date(a.occurrenceScheduledFor).getTime() : Number.MAX_SAFE_INTEGER;
-        const right = b.occurrenceScheduledFor ? new Date(b.occurrenceScheduledFor).getTime() : Number.MAX_SAFE_INTEGER;
-        return left - right;
-      })[0] ?? null
-    );
-  }, [wakePlans]);
+    return active.sort((a, b) => (nextRing(a, now)?.getTime() ?? Infinity) - (nextRing(b, now)?.getTime() ?? Infinity))[0] ?? null;
+  }, [wakePlans, now]);
 
   const hasAnyPlan = wakePlans.some((plan) => !plan.isEmpty);
   const deviceState = wake ? deviceSchedule[wake.id] : undefined;
 
-  /**
-   * Minutes until the wake-up. The concrete occurrence wins when the store has one,
-   * because a weekly plan's next ring may be days away and clock arithmetic alone would
-   * call it "tonight".
-   */
-  const until = useMemo(() => {
-    if (!wake) return null;
-    if (wake.occurrenceScheduledFor) {
-      const at = new Date(wake.occurrenceScheduledFor);
-      const diff = Math.round((at.getTime() - now.getTime()) / 60_000);
-      if (!Number.isNaN(diff) && diff >= 0) return { minutes: diff, at };
-    }
-    return { minutes: minutesUntil(minutesOf(wake.time), nowMinutes(now)), at: null };
-  }, [wake, now]);
+  // Worked out from the plan, as the phone does. The server's last answer may be about a
+  // ring that is over, and clock arithmetic would call a Monday alarm "tonight".
+  const at = wake ? nextRing(wake, now) : null;
+  const until = at ? { at, minutes: Math.round((at.getTime() - now.getTime()) / 60_000) } : null;
 
   const clock = wake ? clockParts(minutesOf(wake.time)) : null;
 
   let distance: string | null = null;
   let spokenDistance: string | null = null;
   if (until) {
-    if (until.minutes >= MINUTES_PER_DAY && until.at) {
+    if (until.minutes >= MINUTES_PER_DAY) {
       distance = longDate(until.at);
       spokenDistance = distance;
     } else {
@@ -101,21 +89,26 @@ export default function BedtimeRoute() {
 
   const notArmed = wake && deviceState && deviceState.status !== 'scheduled';
 
+  // Until the alarms are known, "nothing is set to wake you" could be false.
+  const unknown = alarmsKnown ? null : hydrationError && !isHydrating ? 'Your alarms did not load' : 'Checking your alarms';
+
   const wakeSummary = wake && clock
     ? ['Next wake-up', clock.spoken, spokenDistance, wake.repeatLabel].filter(Boolean).join(', ')
-    : hasAnyPlan
+    : unknown
+      ? unknown
+      : hasAnyPlan
       ? 'Your alarm is off. Nothing is set to wake you.'
       : 'No alarm set. Nothing is set to wake you.';
 
   return (
     <View style={styles.root}>
-      <NightSky theme={theme} height={height} />
+      {copyTop === null ? null : <NightSky theme={theme} height={Math.min(height, copyTop / LOWEST_CREST)} />}
       <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right', 'bottom']}>
         <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
           <BackButton />
 
-          <View style={styles.center}>
-            <View style={styles.moon}>
+          <View style={styles.center} onLayout={({ nativeEvent }) => setCenterTop(nativeEvent.layout.y)}>
+            <View style={styles.moon} onLayout={({ nativeEvent }) => setMoonBottom(nativeEvent.layout.y + nativeEvent.layout.height)}>
               <Icon as={Icons.moon} size={44} color={theme.accent} />
             </View>
 
@@ -137,8 +130,8 @@ export default function BedtimeRoute() {
                 </>
               ) : (
                 <>
-                  <Text style={styles.stateTitle}>{hasAnyPlan ? 'Your alarm is off' : 'No alarm set'}</Text>
-                  <Text style={styles.muted}>Nothing is set to wake you.</Text>
+                  <Text style={styles.stateTitle}>{unknown ?? (hasAnyPlan ? 'Your alarm is off' : 'No alarm set')}</Text>
+                  {unknown ? null : <Text style={styles.muted}>Nothing is set to wake you.</Text>}
                 </>
               )}
             </View>
@@ -146,7 +139,7 @@ export default function BedtimeRoute() {
             {notArmed ? (
               <Text style={styles.warning}>
                 {deviceState?.status === 'error'
-                  ? "This phone couldn't set the alarm. Adjust wake-up to try again."
+                  ? "This alarm isn't ready on this phone. Adjust wake-up to see why."
                   : "This alarm isn't set on this phone yet."}
               </Text>
             ) : null}

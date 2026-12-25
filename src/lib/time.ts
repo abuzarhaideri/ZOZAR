@@ -1,17 +1,20 @@
 /**
  * Clock arithmetic shared by every screen that talks about the night.
  *
- * Alarm times are stored as 24-hour "HH:MM" strings in the plan's own timezone, and all
- * maths here is in minutes-of-day so that wrapping past midnight is a single modulo
+ * Alarm times arrive as "2:30 PM" from the server and as "14:30" from an edit, and both are
+ * wall-clock times in the plan's own timezone. All maths here is in minutes-of-day so that wrapping past midnight is a single modulo
  * rather than a Date calculation that can go wrong across a DST change.
  */
 
 export const MINUTES_PER_DAY = 1440;
 
+/** Minutes of the day for "2:30 PM" or "14:30". */
 export function minutesOf(time: string): number {
-  const [hours, minutes] = time.split(':').map((part) => Number.parseInt(part, 10));
-  if (Number.isNaN(hours) || Number.isNaN(minutes)) return 0;
-  return hours * 60 + minutes;
+  const match = time.trim().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+  if (!match) return 0;
+  const period = match[3]?.toUpperCase();
+  const hours = period ? (Number(match[1]) % 12) + (period === 'PM' ? 12 : 0) : Number(match[1]);
+  return hours * 60 + Number(match[2]);
 }
 
 export function wrapMinutes(total: number): number {

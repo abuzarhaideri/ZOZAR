@@ -1,25 +1,18 @@
 import { File, Paths } from 'expo-file-system';
 import { Platform } from 'react-native';
 
-import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
-import type { PushTokenRegistration } from '@/services/push-token-service';
+import { nextRing } from '@/lib/alarm-schedule';
+import type { MissedWake } from '@/lib/missed-wakes';
 import { isApiConfigured } from '@/lib/api-client';
 import { createRestRepository } from './rest-repository';
-import type {
-  Commitment as DomainCommitment,
-  Difficulty as DomainDifficulty,
-  Message as DomainMessage,
-  WakeOccurrence as DomainWakeOccurrence,
-  WakePlan as DomainWakePlan,
-  WakeSoundKey,
-} from '@/types/domain';
+import type { Difficulty as DomainDifficulty, WakeOccurrenceStatus, WakeSoundKey } from '@/types/domain';
 
 export type RepositoryMode = 'REST' | 'LOCAL_FALLBACK';
 export type UiDifficulty = 'Easy' | 'Medium' | 'Hard';
-export type RepositorySession = { userId: string; email?: string; displayName?: string; profilePhotoUri?: string };
+export type RepositorySession = { userId: string; email?: string; displayName?: string };
 export type RepositoryAuthResult = { session: RepositorySession | null; requiresEmailConfirmation: boolean };
 /**
- * The label a plan carries when nobody will be told, and the only way to test for it.
+ * The label a plan carries when nobody can see it missed, and the only way to test for it.
  *
  * Screens used to compare `protectedBy` against this literal string. Rewording the
  * label would then have made the ringing screen claim someone would be told when nobody
@@ -61,7 +54,7 @@ export type RepositoryWakeOccurrence = {
   scheduledFor: string;
   difficulty: UiDifficulty;
   graceMinutes: number;
-  status: DomainWakeOccurrence['status'];
+  status: WakeOccurrenceStatus;
 };
 
 export type RepositoryWakePlanInput = {
@@ -89,7 +82,8 @@ export type RepositoryCircleMember = {
   circleId?: string;
 };
 export type ChatRetention = '7d' | '30d';
-export type RepositoryChatMessage = { id: string; body: string; timestamp: string; author: 'me' | 'them'; kind?: 'text' | 'voice' | 'system'; voiceUri?: string; expiresAt?: string };
+export type RepositoryConversation = { messages: RepositoryChatMessage[]; retention: ChatRetention };
+export type RepositoryChatMessage = { id: string; body: string; timestamp: string; author: 'me' | 'them'; kind?: 'text' | 'system'; expiresAt?: string };
 
 export type ZOZARRepository = {
   readonly mode: RepositoryMode;
@@ -97,7 +91,6 @@ export type ZOZARRepository = {
   signIn: (email: string, password: string) => Promise<RepositorySession>;
   restoreSession: () => Promise<RepositorySession | null>;
   signOut: () => Promise<void>;
-  updateProfilePhoto: (uri: string) => Promise<string>;
   listCommitments: () => Promise<RepositoryCommitment[]>;
   createCommitment: (title: string, time: string) => Promise<RepositoryCommitment>;
   updateCommitment: (id: string, title: string, startsAt: string) => Promise<RepositoryCommitment>;
@@ -109,23 +102,21 @@ export type ZOZARRepository = {
   updateWakePlan: (id: string, input: Partial<RepositoryWakePlanInput>) => Promise<RepositoryWakePlan>;
   deleteWakePlan: (id: string) => Promise<void>;
   listWakeOccurrences: (wakePlanId?: string) => Promise<RepositoryWakeOccurrence[]>;
-  getWakeOccurrence: (occurrenceId: string) => Promise<RepositoryWakeOccurrence | null>;
   setWakePlanActive: (id: string, active: boolean) => Promise<RepositoryWakePlan>;
   setWakeDifficulty: (id: string, difficulty: UiDifficulty) => Promise<void>;
   saveWakePlan: (input: RepositoryWakePlanInput) => Promise<RepositoryWakePlan>;
-  confirmWake: (occurrenceId: string) => Promise<void>;
-  recordWakeSnooze: (occurrenceId: string) => Promise<void>;
+  /** Records that someone got up for one ring, named by its alarm and the time it was due. */
+  confirmRing: (planId: string, scheduledFor: Date, at: Date) => Promise<void>;
+  snoozeRing: (planId: string, scheduledFor: Date, at: Date) => Promise<void>;
   listCircleMembers: () => Promise<RepositoryCircleMember[]>;
   inviteCircleMember: (email: string) => Promise<void>;
   respondToCircleInvitation: (id: string, accept: boolean) => Promise<void>;
   removeCircleMember: (id: string) => Promise<void>;
-  listMessages: (threadId: string) => Promise<RepositoryChatMessage[]>;
-  getChatRetention: (threadId: string) => Promise<ChatRetention>;
+  /** Alarms this person was asked to look out for that went unanswered in the last day. */
+  listMissedWakes: () => Promise<MissedWake[]>;
+  loadConversation: (threadId: string) => Promise<RepositoryConversation>;
   setChatRetention: (threadId: string, retention: ChatRetention) => Promise<void>;
-  subscribeMessages: (threadId: string, onChange: () => void) => Promise<() => void>;
   sendMessage: (threadId: string, body: string) => Promise<RepositoryChatMessage | null>;
-  sendVoiceNote: (threadId: string, artifact: VoiceNoteArtifact) => Promise<void>;
-  upsertDeviceToken: (registration: PushTokenRegistration) => Promise<void>;
 };
 
 const MAX_WAKE_PLANS = 3;
@@ -293,7 +284,6 @@ const LOCAL_USER_ID = 'local-user';
 
 type LocalAccountData = {
   displayName?: string;
-  profilePhotoUri?: string;
   commitments: RepositoryCommitment[];
   wakePlans: RepositoryWakePlan[];
   wakeOccurrences: RepositoryWakeOccurrence[];
@@ -348,7 +338,6 @@ function sanitizeAccount(value: unknown): LocalAccountData {
   const raw = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
   return {
     displayName: typeof raw.displayName === 'string' ? raw.displayName : undefined,
-    profilePhotoUri: typeof raw.profilePhotoUri === 'string' ? raw.profilePhotoUri : undefined,
     commitments: arrayOr(raw.commitments),
     wakePlans: arrayOr(raw.wakePlans),
     wakeOccurrences: arrayOr(raw.wakeOccurrences),
@@ -437,7 +426,6 @@ function localRepository(): ZOZARRepository {
   let messages: RepositoryChatMessage[] = [];
   let chatRetention: ChatRetention = '30d';
   let displayName: string | undefined;
-  let profilePhotoUri: string | undefined;
 
   let persisted: LocalPersistedState = emptyState();
 
@@ -449,11 +437,10 @@ function localRepository(): ZOZARRepository {
     messages = data.messages;
     chatRetention = data.chatRetention;
     displayName = data.displayName;
-    profilePhotoUri = data.profilePhotoUri;
   }
 
   function currentAccount(): LocalAccountData {
-    return { displayName, profilePhotoUri, commitments, wakePlans, wakeOccurrences, members, messages, chatRetention };
+    return { displayName, commitments, wakePlans, wakeOccurrences, members, messages, chatRetention };
   }
 
   /** Folds the in-memory account back into the document and writes it. */
@@ -496,7 +483,7 @@ function localRepository(): ZOZARRepository {
 
   function sessionResult(): RepositorySession {
     const session = persisted.session ?? { userId: LOCAL_USER_ID };
-    return { ...session, ...(displayName ? { displayName } : {}), ...(profilePhotoUri ? { profilePhotoUri } : {}) };
+    return { ...session, ...(displayName ? { displayName } : {}) };
   }
 
   const ready: Promise<void> = loadPersistedState().then((state) => {
@@ -559,6 +546,19 @@ function localRepository(): ZOZARRepository {
     return withOccurrence(next) as RepositoryWakePlan;
   }
 
+  /** Settles one ring and moves its plan on: to the next day, or off if it was a one-time alarm. */
+  function confirmLocalRing(planId: string, scheduledFor: Date) {
+    const plan = wakePlans.find((item) => item.id === planId);
+    if (!plan) return;
+    wakeOccurrences = wakeOccurrences.map((item) =>
+      item.wakePlanId === planId && new Date(item.scheduledFor).getTime() <= scheduledFor.getTime() && ['scheduled', 'ringing', 'missed'].includes(item.status)
+        ? { ...item, status: 'confirmed' }
+        : item);
+    if (plan.status !== 'Active') return;
+    if (nextRing(plan)) scheduleLocalOccurrence(plan);
+    else updateLocalPlan(planId, { active: false });
+  }
+
   function createLocalPlan(input: RepositoryWakePlanInput) {
     if (wakePlans.length >= MAX_WAKE_PLANS) throw new Error('You can save up to three wake plans.');
     const next = localPlanFromInput({ ...input, active: false }, `local-wake-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -599,7 +599,6 @@ function localRepository(): ZOZARRepository {
       return sessionResult();
     }),
     signOut: read(() => { endSession(); }),
-    updateProfilePhoto: write((uri: string) => { profilePhotoUri = uri; return uri; }),
     listCommitments: read(() => commitments),
     createCommitment: write((title: string, time: string) => {
       const startsAt = commitmentDate(time).toISOString();
@@ -628,12 +627,11 @@ function localRepository(): ZOZARRepository {
       wakeOccurrences = wakeOccurrences.filter((item) => item.wakePlanId !== id);
     }),
     listWakeOccurrences: read((wakePlanId?: string) => wakeOccurrences.filter((item) => !wakePlanId || item.wakePlanId === wakePlanId)),
-    getWakeOccurrence: read((occurrenceId: string) => wakeOccurrences.find((item) => item.id === occurrenceId) ?? null),
     setWakePlanActive: write((id: string, active: boolean) => updateLocalPlan(id, { active })),
     setWakeDifficulty: write((id: string, difficulty: UiDifficulty) => { updateLocalPlan(id, { difficulty }); }),
     saveWakePlan: write((input: RepositoryWakePlanInput) => input.id ? updateLocalPlan(input.id, input) : createLocalPlan(input)),
-    confirmWake: write((occurrenceId: string) => { if (!wakeOccurrences.some((item) => item.id === occurrenceId)) throw new Error('No active wake occurrence is available to confirm.'); wakeOccurrences = wakeOccurrences.map((item) => item.id === occurrenceId ? { ...item, status: 'confirmed' } : item); }),
-    recordWakeSnooze: async () => undefined,
+    confirmRing: write((planId: string, scheduledFor: Date) => confirmLocalRing(planId, scheduledFor)),
+    snoozeRing: async () => undefined,
     listCircleMembers: read(() => members),
     inviteCircleMember: write((email: string) => { const name = email.split('@')[0]; members = [...members, { id: `local-member-${Date.now()}`, name, initials: initials(name), detail: 'Invited, waiting for them', status: 'Pending', relationship: 'outgoing' }]; }),
     respondToCircleInvitation: write((id: string, accept: boolean) => {
@@ -643,16 +641,13 @@ function localRepository(): ZOZARRepository {
         : members.filter((member) => member.id !== id);
     }),
     removeCircleMember: write((id: string) => { members = members.filter((member) => member.id !== id); }),
-    listMessages: read(() => messages),
-    getChatRetention: read(() => chatRetention),
+    listMissedWakes: read(() => []),
+    loadConversation: read(() => ({ messages, retention: chatRetention })),
     setChatRetention: write((_threadId: string, retention: ChatRetention) => {
       chatRetention = retention;
       messages = [...messages, { id: `local-system-${Date.now()}`, body: `Messages now disappear after ${retention === '7d' ? '1 week' : '1 month'}.`, timestamp: 'Now', author: 'me', kind: 'system' }];
     }),
-    subscribeMessages: async () => () => undefined,
     sendMessage: write((_threadId: string, body: string) => { const message = { id: `local-message-${Date.now()}`, body, timestamp: 'Now', author: 'me' as const }; messages = [...messages, message]; return message; }),
-    sendVoiceNote: async () => undefined,
-    upsertDeviceToken: async () => undefined,
   };
 }
 
@@ -660,10 +655,7 @@ function localRepository(): ZOZARRepository {
  * Whether the repository persists to a server.
  *
  * The local fallback does not, so anything that only makes sense against a backend —
- * registering a push token, refetching a list after a write — is gated on this rather
- * than on a mode name. These checks previously compared against 'APPWRITE' in two places
- * and both broke when the backend changed; naming the capability keeps the next change to
- * one line.
+ * refetching a list after a write — is gated on this rather than on a mode name.
  */
 export function isServerBacked(mode: RepositoryMode): boolean {
   return mode === 'REST';

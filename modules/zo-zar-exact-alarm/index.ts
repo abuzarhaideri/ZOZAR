@@ -1,2 +1,20 @@
-export { default, acknowledgePendingEvent, cancelAlarm, completeAlarm, getFullScreenAlarmStatus, getLaunchAlarm, getPendingEvents, getScheduledAlarms, getStatus, scheduleAlarm, snoozeAlarm } from './src/ZoZarExactAlarmModule';
-export type { ExactAlarmStatus, FullScreenAlarmStatus, NativeAlarmEvent, NativeAlarmPayload } from './src/ZoZarExactAlarmModule';
+export {
+  default,
+  acknowledgePendingEvent,
+  cancelAlarm,
+  cancelAllAlarms,
+  completeAlarm,
+  getDoNotDisturbAccessStatus,
+  getFullScreenAlarmStatus,
+  getPendingEvents,
+  getRingingAlarmIds,
+  getScheduledAlarms,
+  getStatus,
+  isAlarmCategoryOff,
+  isSilencedByDoNotDisturb,
+  openRingingAlarm,
+  restoreAlarms,
+  scheduleAlarm,
+  snoozeAlarm,
+} from './src/ZoZarExactAlarmModule';
+export type { ExactAlarmStatus, AccessStatus, NativeAlarmEvent, NativeAlarmPayload, ScheduledNativeAlarm } from './src/ZoZarExactAlarmModule';

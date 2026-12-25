@@ -1,121 +1,77 @@
-import {
-  getRecordingPermissionsAsync,
-  requestRecordingPermissionsAsync,
-} from 'expo-audio';
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
 
 import {
   getDoNotDisturbAccessStatus,
   getExactAlarmAccessStatus,
+  getFullScreenAccessStatus,
+  isAlarmCategoryOff,
+  openAppNotificationSettings,
   openDoNotDisturbAccessSettings,
   openExactAlarmSettings,
+  openFullScreenAlarmSettings,
   type SpecialAccessStatus,
 } from './android-dnd-service';
 import { configureNotificationChannels } from './notification-service';
 
-export type RuntimePermissionStatus = 'granted' | 'denied' | 'undetermined' | 'not-applicable';
+/** `blocked` means Android will not show its question again, so only its settings can help. */
+export type NotificationAccess = 'granted' | 'can-ask' | 'blocked' | 'not-applicable';
 
 export type WakePermissionStatus = {
-  notifications: RuntimePermissionStatus;
-  microphone: RuntimePermissionStatus;
+  notifications: NotificationAccess;
+  /** Notifications are allowed, but not the alarm's own category of them. */
+  alarmCategoryOff: boolean;
   exactAlarm: SpecialAccessStatus;
+  fullScreen: SpecialAccessStatus;
   doNotDisturb: SpecialAccessStatus;
+  /**
+   * Whether an alarm can do its job: ring on time, and put something on the screen that
+   * stops it. The other two make it easier to reach and are not worth refusing one over.
+   */
   readyForWake: boolean;
 };
 
-export type WakePermissionStep =
-  | 'notifications'
-  | 'microphone'
-  | 'exact-alarm'
-  | 'do-not-disturb'
-  | null;
+export type WakePermissionStep = 'notifications' | 'exact-alarm' | 'full-screen' | 'do-not-disturb';
 
-function runtimeStatus(granted: boolean, status: string): RuntimePermissionStatus {
-  if (granted) return 'granted';
-  return status === 'undetermined' ? 'undetermined' : 'denied';
+export function isAllowed(status: NotificationAccess | SpecialAccessStatus): boolean {
+  return status === 'granted' || status === 'not-applicable';
+}
+
+async function getNotificationAccess(): Promise<NotificationAccess> {
+  if (Platform.OS === 'web') return 'not-applicable';
+  // `status`, not `granted`: the second stays true when notifications are switched off for
+  // the whole app in Android's settings.
+  const { status, granted, canAskAgain } = await Notifications.getPermissionsAsync();
+  if (status === 'granted') return 'granted';
+  return canAskAgain && !granted ? 'can-ask' : 'blocked';
 }
 
 export async function getWakePermissionStatus(): Promise<WakePermissionStatus> {
   await configureNotificationChannels();
-  const notificationsResponse =
-    Platform.OS === 'web' ? null : await Notifications.getPermissionsAsync();
-  const microphoneResponse =
-    Platform.OS === 'web' ? null : await getRecordingPermissionsAsync();
-  const exactAlarm = await getExactAlarmAccessStatus();
-  const doNotDisturb = await getDoNotDisturbAccessStatus();
-  const specialAccessReady =
-    (exactAlarm === 'granted' || exactAlarm === 'not-applicable') &&
-    (doNotDisturb === 'granted' || doNotDisturb === 'not-applicable');
-
-  const notifications = notificationsResponse
-    ? runtimeStatus(notificationsResponse.granted, notificationsResponse.status)
-    : 'not-applicable';
-  const microphone = microphoneResponse
-    ? runtimeStatus(microphoneResponse.granted, microphoneResponse.status)
-    : 'not-applicable';
-
+  const [notifications, alarmCategoryOff, exactAlarm, fullScreen, doNotDisturb] = await Promise.all([
+    getNotificationAccess(),
+    isAlarmCategoryOff(),
+    getExactAlarmAccessStatus(),
+    getFullScreenAccessStatus(),
+    getDoNotDisturbAccessStatus(),
+  ]);
   return {
     notifications,
-    microphone,
+    alarmCategoryOff,
     exactAlarm,
+    fullScreen,
     doNotDisturb,
-    readyForWake:
-      (notifications === 'granted' || notifications === 'not-applicable') &&
-      specialAccessReady,
+    readyForWake: isAllowed(notifications) && !alarmCategoryOff && isAllowed(exactAlarm),
   };
 }
 
-/** Requests the runtime prompts Expo can request directly. */
-export async function requestWakeRuntimePermissions(): Promise<WakePermissionStatus> {
-  await configureNotificationChannels();
-  if (Platform.OS !== 'web') {
-    const notificationStatus = await Notifications.getPermissionsAsync();
-    if (!notificationStatus.granted) await Notifications.requestPermissionsAsync();
-  }
-  await requestVoiceRuntimePermission();
-  return getWakePermissionStatus();
-}
-
-export async function requestVoiceRuntimePermission(): Promise<RuntimePermissionStatus> {
-  if (Platform.OS === 'web') return 'not-applicable';
-  const current = await getRecordingPermissionsAsync();
-  const response = current.granted ? current : await requestRecordingPermissionsAsync();
-  return runtimeStatus(response.granted, response.status);
-}
-
-/** Request or open exactly one permission and let the caller re-check on focus. */
-export async function requestWakePermissionStep(step: Exclude<WakePermissionStep, null>): Promise<void> {
-  if (step === 'notifications') {
-    if (Platform.OS !== 'web') await Notifications.requestPermissionsAsync();
-    return;
-  }
-  if (step === 'microphone') {
-    await requestVoiceRuntimePermission();
-    return;
-  }
-  if (step === 'exact-alarm') {
-    await openExactAlarmSettings();
-    return;
-  }
-  await openDoNotDisturbAccessSettings();
-}
-
-/** Opens one required Android special-access screen; re-check after returning. */
-export async function openNextWakePermissionStep(
-  status: WakePermissionStatus
-): Promise<WakePermissionStep> {
-  if (status.notifications !== 'granted') {
-    await requestWakePermissionStep('notifications');
-    return 'notifications';
-  }
-  if (status.exactAlarm !== 'granted' && status.exactAlarm !== 'not-applicable') {
-    await openExactAlarmSettings();
-    return 'exact-alarm';
-  }
-  if (status.doNotDisturb !== 'granted' && status.doNotDisturb !== 'not-applicable') {
-    await openDoNotDisturbAccessSettings();
-    return 'do-not-disturb';
-  }
-  return null;
+/** Asks for, or opens the settings of, exactly one permission. The caller checks again after. */
+export async function requestWakePermissionStep(step: WakePermissionStep): Promise<void> {
+  if (step === 'exact-alarm') return openExactAlarmSettings();
+  if (step === 'full-screen') return openFullScreenAlarmSettings();
+  if (step === 'do-not-disturb') return openDoNotDisturbAccessSettings();
+  // Android shows its question twice at most. After that, asking does nothing at all.
+  // Once allowed, only a category that was turned off is left to fix, also in settings.
+  if ((await getNotificationAccess()) !== 'can-ask') return openAppNotificationSettings();
+  await Notifications.requestPermissionsAsync();
 }

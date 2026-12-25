@@ -1,8 +1,10 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { sql } from 'drizzle-orm';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isNull, sql } from 'drizzle-orm';
+import pg from 'pg';
 
 import { createApp } from '@/app';
 import { closeDatabase, getDatabase, schema } from '@/db/client';
+import { signInAttempts } from '@/routes/auth';
 import { hashRefreshToken, resetSigningKeyCache } from '@/auth/tokens';
 
 /**
@@ -44,6 +46,7 @@ suite('auth routes', () => {
   });
 
   beforeEach(async () => {
+    signInAttempts.reset();
     // Truncating users cascades to refresh tokens and everything else keyed off a user.
     await getDatabase().execute(sql`truncate table ${schema.users} cascade`);
   });
@@ -82,7 +85,7 @@ suite('auth routes', () => {
       const [row] = await getDatabase().select({ hash: schema.users.passwordHash }).from(schema.users).limit(1);
       expect(row?.hash).toBeTruthy();
       expect(row?.hash).not.toContain(credentials.password);
-      expect(row?.hash).toMatch(/^scrypt\$32768\$8\$1\$/);
+      expect(row?.hash).toMatch(/^scrypt\$16384\$8\$1\$/);
     });
   });
 
@@ -124,9 +127,18 @@ suite('auth routes', () => {
       expect(body?.accessToken).toBeTypeOf('string');
     });
 
+    /** Moves every spent token's rotation into the past, beyond the grace period. */
+    async function agePastGrace() {
+      await getDatabase().execute(
+        sql`update ${schema.refreshTokens} set revoked_at = revoked_at - interval '2 minutes' where revoked_at is not null`,
+      );
+    }
+
     it('refuses to reuse a rotated token', async () => {
       const first = await signUp();
-      await post('/auth/refresh', { refreshToken: first });
+      const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/refresh', { refreshToken: second });
+      await agePastGrace();
       const replay = await post('/auth/refresh', { refreshToken: first });
       expect(replay.status).toBe(401);
     });
@@ -136,11 +148,101 @@ suite('auth routes', () => {
       // is legitimate, so both lose the session.
       const first = await signUp();
       const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      const third = (await post('/auth/refresh', { refreshToken: second })).body!.refreshToken as string;
 
+      await agePastGrace();
       await post('/auth/refresh', { refreshToken: first });
 
-      const stillValid = await post('/auth/refresh', { refreshToken: second });
+      const stillValid = await post('/auth/refresh', { refreshToken: third });
       expect(stillValid.status).toBe(401);
+    });
+
+    it('lets a phone that lost the reply try again hours later, more than once', async () => {
+      const first = await signUp();
+      await post('/auth/refresh', { refreshToken: first });
+      await agePastGrace();
+      await post('/auth/refresh', { refreshToken: first });
+      await agePastGrace();
+      const received = await post('/auth/refresh', { refreshToken: first });
+      expect(received.status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: received.body!.refreshToken })).status).toBe(200);
+    });
+
+    it('ends the session for both when a stolen old token is used before the real one', async () => {
+      const first = await signUp();
+      const real = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await agePastGrace();
+      const thief = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      expect((await post('/auth/refresh', { refreshToken: real })).status).toBe(401);
+      expect((await post('/auth/refresh', { refreshToken: thief })).status).toBe(401);
+    });
+
+    it('lets a phone that lost the reply to a refresh try again straight away', async () => {
+      const first = await signUp();
+      const lost = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      const retry = await post('/auth/refresh', { refreshToken: first });
+      expect(retry.status).toBe(200);
+      // Neither copy is a sign of theft yet, so both still work.
+      expect((await post('/auth/refresh', { refreshToken: retry.body!.refreshToken })).status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: lost })).status).toBe(200);
+    });
+
+    it('does not let an unused leftover token excuse a later replay', async () => {
+      const first = await signUp();
+      // Two copies of one request leave two new tokens; the phone keeps one of them.
+      const kept = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/refresh', { refreshToken: first });
+      const current = (await post('/auth/refresh', { refreshToken: kept })).body!.refreshToken as string;
+      await agePastGrace();
+      expect((await post('/auth/refresh', { refreshToken: first })).status).toBe(401);
+      expect((await post('/auth/refresh', { refreshToken: current })).status).toBe(401);
+    });
+
+    it('notices a stolen old token used while the phone is refreshing', async () => {
+      const first = await signUp();
+      const current = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await agePastGrace();
+
+      // The phone's refresh, stopped halfway: its token is spent but not yet committed.
+      const phone = new pg.Client({ connectionString: process.env.DATABASE_URL });
+      await phone.connect();
+      try {
+        await phone.query('begin');
+        await phone.query(
+          `with next as (
+             insert into refresh_tokens (user_id, token_hash, family_id, expires_at)
+             select user_id, 'the-phones-next-token', family_id, expires_at from refresh_tokens where token_hash = $1
+             returning id
+           )
+           update refresh_tokens set revoked_at = now(), replaced_by = (select id from next) where token_hash = $1`,
+          [hashRefreshToken(current)],
+        );
+        const thief = post('/auth/refresh', { refreshToken: first });
+        // Long enough for it to be waiting on the row the phone holds.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        await phone.query('commit');
+        expect((await thief).status).toBe(401);
+      } finally {
+        await phone.end();
+      }
+      const live = await getDatabase().select().from(schema.refreshTokens).where(isNull(schema.refreshTokens.revokedAt));
+      expect(live).toHaveLength(0);
+    });
+
+    it('survives two refreshes sent at the same moment', async () => {
+      const first = await signUp();
+      const results = await Promise.all([
+        post('/auth/refresh', { refreshToken: first }),
+        post('/auth/refresh', { refreshToken: first }),
+      ]);
+      expect(results.map((r) => r.status)).toEqual([200, 200]);
+    });
+
+    it('cannot bring a session back after signing out, even within the grace period', async () => {
+      const first = await signUp();
+      const second = (await post('/auth/refresh', { refreshToken: first })).body!.refreshToken as string;
+      await post('/auth/sign-out', { refreshToken: second });
+      expect((await post('/auth/refresh', { refreshToken: first })).status).toBe(401);
     });
 
     it('rejects an unknown token', async () => {
@@ -172,84 +274,57 @@ suite('auth routes', () => {
     });
   });
 
-  describe('claiming a migrated account', () => {
-    const claimToken = 'migration-issued-claim-token';
+  describe('limiting tries', () => {
+    const guess = (email = credentials.email, password = 'not-the-right-password') => post('/auth/sign-in', { email, password });
 
-    async function seedMigratedUser(expiresAt: Date) {
-      await getDatabase().insert(schema.users).values({
-        email: 'migrated@example.com',
-        passwordHash: null,
-        passwordResetRequired: true,
-        claimTokenHash: hashRefreshToken(claimToken),
-        claimTokenExpiresAt: expiresAt,
-        displayName: 'Migrated Person',
-        timezone: 'Asia/Kolkata',
-      });
-    }
-
-    const future = () => new Date(Date.now() + 7 * 86_400_000);
-
-    it('tells the client a migrated account needs a password instead of failing as bad credentials', async () => {
-      await seedMigratedUser(future());
-      const { status, body } = await post('/auth/sign-in', {
-        email: 'migrated@example.com',
-        password: 'anything-at-all-here',
-      });
-      expect(status).toBe(409);
-      expect(body?.error.code).toBe('password_reset_required');
+    it('refuses the eleventh try, even with the right password, and says how long to wait', async () => {
+      await post('/auth/sign-up', credentials);
+      for (let index = 0; index < 10; index += 1) expect((await guess()).status).toBe(401);
+      const refused = await guess(credentials.email, credentials.password);
+      expect(refused.status).toBe(429);
+      expect(refused.body?.error).toMatchObject({ code: 'rate_limited' });
+      expect(refused.body?.error.message).toMatch(/Wait 15 minutes/);
     });
 
-    it('sets a password when the claim token matches', async () => {
-      await seedMigratedUser(future());
-      const { status, body } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(200);
-      expect(body?.user.displayName).toBe('Migrated Person');
-
-      const signIn = await post('/auth/sign-in', {
-        email: 'migrated@example.com',
-        password: 'a-brand-new-long-password',
-      });
-      expect(signIn.status).toBe(200);
+    it('counts a burst sent all at once', async () => {
+      await post('/auth/sign-up', credentials);
+      const answers = await Promise.all(Array.from({ length: 15 }, () => guess()));
+      expect(answers.filter(({ status }) => status === 401)).toHaveLength(10);
+      expect(answers.filter(({ status }) => status === 429)).toHaveLength(5);
     });
 
-    it('refuses a wrong claim token, so knowing the email is not enough to take the account', async () => {
-      await seedMigratedUser(future());
-      const { status } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken: 'guessed-wrong',
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(401);
+    it('treats an address with no account the same way, however it is written', async () => {
+      for (let index = 0; index < 10; index += 1) expect((await guess(index % 2 ? 'Nobody@Example.com' : ' nobody@example.com ')).status).toBe(401);
+      expect((await guess('nobody@example.com')).status).toBe(429);
     });
 
-    it('refuses an expired claim token', async () => {
-      await seedMigratedUser(new Date(Date.now() - 1000));
-      const { status } = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      expect(status).toBe(401);
+    it('does not count tries the database never answered', async () => {
+      await post('/auth/sign-up', credentials);
+      const lookup = vi.spyOn(getDatabase(), 'select').mockImplementation(() => { throw new Error('database is down'); });
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      for (let index = 0; index < 12; index += 1) expect((await guess(credentials.email, credentials.password)).status).toBe(500);
+      lookup.mockRestore();
+      quiet.mockRestore();
+      expect((await guess(credentials.email, credentials.password)).status).toBe(200);
     });
 
-    it('cannot be replayed to overwrite a password already set', async () => {
-      await seedMigratedUser(future());
-      await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'a-brand-new-long-password',
-      });
-      const replay = await post('/auth/claim-account', {
-        email: 'migrated@example.com',
-        claimToken,
-        password: 'attacker-chosen-password',
-      });
-      expect(replay.status).toBe(401);
+    it('starts again after a sign-in, and never holds up anyone else or a phone already signed in', async () => {
+      const { body } = await post('/auth/sign-up', credentials);
+      await post('/auth/sign-up', { ...credentials, email: 'other@example.com' });
+      for (let index = 0; index < 9; index += 1) await guess();
+      expect((await guess(credentials.email, credentials.password)).status).toBe(200);
+      for (let index = 0; index < 10; index += 1) expect((await guess()).status).toBe(401);
+      expect((await guess()).status).toBe(429);
+      expect((await guess('other@example.com', credentials.password)).status).toBe(200);
+      expect((await post('/auth/refresh', { refreshToken: body?.refreshToken })).status).toBe(200);
     });
+  });
+
+  it('cannot sign in to an account that has no password', async () => {
+    await getDatabase().insert(schema.users).values({ email: 'empty@example.com', passwordHash: null, displayName: 'Empty', timezone: 'Asia/Kolkata' });
+    const { status, body } = await post('/auth/sign-in', { email: 'empty@example.com', password: 'anything-at-all-here' });
+    expect(status).toBe(401);
+    expect(body?.error.code).toBe('invalid_credentials');
   });
 
   describe('route guard', () => {

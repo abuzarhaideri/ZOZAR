@@ -1,11 +1,10 @@
 /**
  * Authorization rules, as pure functions.
  *
- * Appwrite enforced access per row, server-side, so the client could not read what it did
- * not own. Removing Appwrite removes that guarantee, and this module is what replaces it.
- * Every route resolves a decision here before touching data; no route writes its own
- * ownership check, because a check that exists in only one of fifteen handlers is the
- * shape most access-control bugs take.
+ * The database does not know who is asking, so nothing below this module stops one person
+ * from reading another's rows. Every route resolves a decision here before touching data;
+ * no route writes its own ownership check, because a check that exists in only one of
+ * fifteen handlers is the shape most access-control bugs take.
  *
  * Nothing here performs I/O. Callers load the row, ask for a decision, and act on it,
  * which makes the entire security boundary testable without a database.
@@ -97,6 +96,36 @@ export function canRespondToConnection(
   return ALLOW;
 }
 
+/**
+ * Whether an alarm may name this connection as the one that protects it.
+ *
+ * Only someone in the connection may use it, and only once it is accepted. Without this a
+ * request could name two strangers' connection and have one of them told about a wake-up
+ * that has nothing to do with them.
+ */
+export function canProtectWith(session: Session, connection: ConnectionRow | null | undefined): Decision {
+  if (!connection) return deny('notFound', 'Connection does not exist.');
+  if (!isConnectionParty(session, connection)) return deny('notFound', 'Connection does not exist.');
+  if (connection.status !== 'accepted') {
+    return deny('conflict', 'That person is not in your circle now. Choose someone else for this alarm.');
+  }
+  return ALLOW;
+}
+
+/**
+ * A missed wake is shown only to the person who was asked to look out for it, and only
+ * while the two are still connected. Removing someone ends what they can see at once,
+ * including mornings from before they were removed.
+ */
+export function canSeeMissedWake(
+  session: Session,
+  missed: { alertedId: string },
+  stillConnected: boolean,
+): Decision {
+  if (missed.alertedId !== session.userId || !stillConnected) return deny('notFound', 'Resource does not exist.');
+  return ALLOW;
+}
+
 /** Either side can walk away, at any point that leaves something to walk away from.
  * Revoking an already-dead connection is a conflict, not a silent success, so the client
  * does not show a stale row as removed. */
@@ -127,11 +156,17 @@ export function canReadThread(session: Session, thread: ThreadRow | null | undef
   return ALLOW;
 }
 
-/** Reading and writing a thread carry the same rule today. They are separate functions
- * because they are separate questions, and a future change to one must not silently
- * change the other. */
-export function canSendMessage(session: Session, thread: ThreadRow | null | undefined): Decision {
-  return canReadThread(session, thread);
+/** Both people keep the history after one removes the other, but nothing new can be added:
+ * someone who was removed must not go on reaching the person who removed them. */
+export function canSendMessage(
+  session: Session,
+  thread: ThreadRow | null | undefined,
+  stillConnected: boolean,
+): Decision {
+  const readable = canReadThread(session, thread);
+  if (!readable.allowed) return readable;
+  if (!stillConnected) return deny('forbidden', 'You are no longer connected, so this message was not sent.');
+  return ALLOW;
 }
 
 /** Retention governs how long both people's messages survive, so either participant may

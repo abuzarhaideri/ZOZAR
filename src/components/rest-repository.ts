@@ -5,19 +5,20 @@ import {
   apiRequest,
   clearSession,
   isApiConfigured,
-  peekAccessToken,
   readStoredRefreshToken,
-  uploadToPresignedUrl,
+  readStoredUser,
+  refreshSession,
   type AuthSession,
+  type StoredUser,
 } from '@/lib/api-client';
-import type { PushTokenRegistration } from '@/services/push-token-service';
-import type { VoiceNoteArtifact } from '@/services/voice-recorder-service';
+import type { MissedWake } from '@/lib/missed-wakes';
 import type { WakeSoundKey } from '@/types/domain';
 import type {
   ChatRetention,
   RepositoryChatMessage,
   RepositoryCircleMember,
   RepositoryCommitment,
+  RepositoryConversation,
   RepositorySession,
   RepositoryWakeOccurrence,
   RepositoryWakePlan,
@@ -30,9 +31,7 @@ import { UNPROTECTED_LABEL } from './zo-zar-repository';
 /**
  * The ZO-ZAR API implementation of `ZOZARRepository`.
  *
- * This is the whole point of that interface existing: the backend moved from Appwrite to
- * a self-owned API without a single screen changing. Every shape the UI consumes is
- * produced here, so the server is free to speak its own vocabulary — snake_case tables,
+ * Every shape the UI consumes is produced here, so the server is free to speak its own vocabulary — snake_case tables,
  * ISO instants, 24-hour times — while the UI keeps the display-ready strings it was
  * written against.
  */
@@ -83,13 +82,20 @@ type ServerConnection = {
   threadId: string | null;
 };
 
+type ServerMissedWake = {
+  id: string;
+  connectionId: string;
+  sleeperName: string;
+  scheduledFor: string;
+  confirmedAt: string | null;
+  answeredInTime: boolean;
+};
+
 type ServerMessage = {
   id: string;
   senderId: string;
   type: 'text' | 'voice' | 'system';
   body: string | null;
-  voiceKey: string | null;
-  voiceDurationSeconds: number | null;
   createdAt: string;
   expiresAt: string;
 };
@@ -226,12 +232,12 @@ export class RestRepository implements ZOZARRepository {
 
   private async adopt(session: AuthSession): Promise<RepositorySession> {
     await adoptSession(session);
-    this.userId = session.user.id;
-    return {
-      userId: session.user.id,
-      email: session.user.email,
-      displayName: session.user.displayName,
-    };
+    return this.signedInAs(session.user);
+  }
+
+  private signedInAs(user: StoredUser): RepositorySession {
+    this.userId = user.id;
+    return { userId: user.id, email: user.email, displayName: user.displayName };
   }
 
   async signUp(name: string, email: string, password: string) {
@@ -251,24 +257,26 @@ export class RestRepository implements ZOZARRepository {
   }
 
   /**
-   * Restores a session from the stored refresh token.
+   * Restores the session stored on this phone.
+   *
+   * Does not wait for the server when it knows who was signed in: an alarm app has to open
+   * at six in the morning with no signal. The first request renews the token, and if the
+   * server refuses it `onSessionRejected` ends the session then.
    *
    * Returns null rather than throwing when there is no usable token: "not signed in" is
    * the normal state on a fresh install, not an error to surface.
    */
   async restoreSession(): Promise<RepositorySession | null> {
-    const stored = await readStoredRefreshToken();
-    if (!stored) return null;
+    if (!(await readStoredRefreshToken())) return null;
+    const known = await readStoredUser();
+    if (known) return this.signedInAs(known);
 
+    // Signed in by a version that did not store who; ask once.
     try {
-      const session = await apiPublic<AuthSession>('/auth/refresh', { refreshToken: stored });
-      return this.adopt(session);
+      return this.signedInAs((await refreshSession()).user);
     } catch (error) {
-      // A network failure must not look like a signed-out user, or a commuter in a tunnel
-      // gets logged out. Only an actual rejection clears the stored credential.
-      if (error instanceof ApiError && error.code === 'network') throw error;
-      await clearSession();
-      return null;
+      if (error instanceof ApiError && (error.status === 401 || error.status === 400)) return null;
+      throw error;
     }
   }
 
@@ -277,30 +285,11 @@ export class RestRepository implements ZOZARRepository {
     if (stored) {
       // Best effort: the local session is cleared regardless, since a user who taps sign
       // out must end up signed out even with no connectivity.
-      await apiPublic('/auth/sign-out', { refreshToken: stored }).catch(() => undefined);
+      await apiPublic('/auth/sign-out', { refreshToken: stored }, 5_000).catch(() => undefined);
     }
     this.userId = null;
     this.threads.clear();
     await clearSession();
-  }
-
-  async updateProfilePhoto(uri: string): Promise<string> {
-    const contentType = uri.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
-    const presigned = await apiRequest<{ key: string; uploadUrl: string }>('/v1/uploads', {
-      method: 'POST',
-      body: JSON.stringify({ kind: 'profile-photo', contentType }),
-    });
-
-    await uploadToPresignedUrl(presigned.uploadUrl, uri, contentType);
-    await apiRequest('/v1/uploads/profile-photo', {
-      method: 'POST',
-      body: JSON.stringify({ key: presigned.key }),
-    });
-
-    const { downloadUrl } = await apiRequest<{ downloadUrl: string }>(
-      `/v1/uploads/download?key=${encodeURIComponent(presigned.key)}`,
-    );
-    return downloadUrl;
   }
 
   async listCommitments(): Promise<RepositoryCommitment[]> {
@@ -395,20 +384,6 @@ export class RestRepository implements ZOZARRepository {
     return occurrences.map(mapOccurrence);
   }
 
-  async getWakeOccurrence(occurrenceId: string): Promise<RepositoryWakeOccurrence | null> {
-    try {
-      const { occurrence } = await apiRequest<{ occurrence: ServerOccurrence }>(
-        `/v1/wake-occurrences/${occurrenceId}`,
-      );
-      return mapOccurrence(occurrence);
-    } catch (error) {
-      // A missing occurrence is an expected outcome when a plan was edited since the
-      // alarm was scheduled, so it reads as null rather than an error.
-      if (error instanceof ApiError && error.code === 'not_found') return null;
-      throw error;
-    }
-  }
-
   async setWakePlanActive(id: string, active: boolean): Promise<RepositoryWakePlan> {
     const { wakePlan } = await apiRequest<{ wakePlan: ServerWakePlan }>(`/v1/wake-plans/${id}/active`, {
       method: 'POST',
@@ -437,12 +412,19 @@ export class RestRepository implements ZOZARRepository {
     return this.createWakePlan(input);
   }
 
-  async confirmWake(occurrenceId: string): Promise<void> {
-    await apiRequest(`/v1/wake-occurrences/${occurrenceId}/confirm`, { method: 'POST' });
+  async confirmRing(planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await this.reportRing('confirm-ring', planId, scheduledFor, at);
   }
 
-  async recordWakeSnooze(occurrenceId: string): Promise<void> {
-    await apiRequest(`/v1/wake-occurrences/${occurrenceId}/snooze`, { method: 'POST' });
+  async snoozeRing(planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await this.reportRing('snooze-ring', planId, scheduledFor, at);
+  }
+
+  private async reportRing(event: 'confirm-ring' | 'snooze-ring', planId: string, scheduledFor: Date, at: Date): Promise<void> {
+    await apiRequest(`/v1/wake-plans/${encodeURIComponent(planId)}/${event}`, {
+      method: 'POST',
+      body: JSON.stringify({ scheduledFor: scheduledFor.toISOString(), at: at.toISOString() }),
+    });
   }
 
   private async fetchConnections(): Promise<ServerConnection[]> {
@@ -470,12 +452,17 @@ export class RestRepository implements ZOZARRepository {
           id: connection.id,
           name,
           initials: initialsOf(name),
-          detail: connection.status === 'accepted' ? email : outgoing ? 'Invitation sent' : 'Wants to protect your wake',
+          detail: connection.status === 'accepted' ? email : outgoing ? 'Has not accepted yet' : 'Asked you to look out for them',
           status: connection.status === 'accepted' ? ('Accepted' as const) : ('Pending' as const),
           relationship: connection.relationship,
           circleId: connection.id,
         };
       });
+  }
+
+  async listMissedWakes(): Promise<MissedWake[]> {
+    const { missedWakes } = await apiRequest<{ missedWakes: ServerMissedWake[] }>('/v1/missed-wakes');
+    return missedWakes.map(({ connectionId, sleeperName, ...wake }) => ({ ...wake, memberId: connectionId, name: sleeperName }));
   }
 
   async inviteCircleMember(email: string): Promise<void> {
@@ -508,47 +495,23 @@ export class RestRepository implements ZOZARRepository {
     return id;
   }
 
-  async listMessages(threadId: string): Promise<RepositoryChatMessage[]> {
+  async loadConversation(threadId: string): Promise<RepositoryConversation> {
     const resolved = await this.resolveThread(threadId);
-    const { messages } = await apiRequest<{ messages: ServerMessage[] }>(
+    const { messages, retention } = await apiRequest<{ messages: ServerMessage[]; retention: ChatRetention }>(
       `/v1/chat/threads/${resolved}/messages`,
     );
-
-    return Promise.all(messages.map((message) => this.mapMessage(message)));
+    return { messages: messages.map((message) => this.mapMessage(message)), retention };
   }
 
-  private async mapMessage(message: ServerMessage): Promise<RepositoryChatMessage> {
-    let voiceUri: string | undefined;
-    if (message.type === 'voice' && message.voiceKey) {
-      try {
-        const { downloadUrl } = await apiRequest<{ downloadUrl: string }>(
-          `/v1/uploads/download?key=${encodeURIComponent(message.voiceKey)}`,
-        );
-        voiceUri = downloadUrl;
-      } catch {
-        // An expired or swept recording leaves the bubble in place without audio, rather
-        // than failing the whole conversation load.
-        voiceUri = undefined;
-      }
-    }
-
+  private mapMessage(message: ServerMessage): RepositoryChatMessage {
     return {
       id: message.id,
       body: message.body ?? (message.type === 'voice' ? 'Voice note' : ''),
       timestamp: displayTime(message.createdAt),
       author: message.senderId === this.userId ? 'me' : 'them',
-      kind: message.type,
-      voiceUri,
+      kind: message.type === 'system' ? 'system' : 'text',
       expiresAt: message.expiresAt,
     };
-  }
-
-  async getChatRetention(threadId: string): Promise<ChatRetention> {
-    const resolved = await this.resolveThread(threadId);
-    const { thread } = await apiRequest<{ thread: { retention: ChatRetention } }>(
-      `/v1/chat/threads/${resolved}`,
-    );
-    return thread.retention;
   }
 
   async setChatRetention(threadId: string, retention: ChatRetention): Promise<void> {
@@ -559,58 +522,6 @@ export class RestRepository implements ZOZARRepository {
     });
   }
 
-  /**
-   * Watches a conversation over the WebSocket API.
-   *
-   * The callback is a change signal, not a payload: it tells the store to refetch rather
-   * than handing it a message to splice in. That keeps one code path building the message
-   * list, so a realtime event and a cold load cannot disagree about what the conversation
-   * contains.
-   *
-   * Falls back to doing nothing when no WebSocket URL is configured. Realtime is an
-   * enhancement here; the chat still works by fetching.
-   */
-  async subscribeMessages(threadId: string, onChange: () => void): Promise<() => void> {
-    const wsBase = process.env.EXPO_PUBLIC_WS_URL?.trim();
-    if (!wsBase) return () => undefined;
-
-    const resolved = await this.resolveThread(threadId);
-    // The socket authenticates with an access token in the query string, since a
-    // WebSocket handshake cannot carry an Authorization header. A request is made first so
-    // the token in hand is fresh rather than one about to expire mid-connection.
-    await apiRequest(`/v1/chat/threads/${resolved}`);
-    const token = peekAccessToken();
-    if (!token) return () => undefined;
-
-    let socket: WebSocket | null = new WebSocket(`${wsBase}?token=${encodeURIComponent(token)}`);
-    let closed = false;
-
-    socket.onopen = () => {
-      socket?.send(JSON.stringify({ action: 'subscribe', threadId: resolved }));
-    };
-
-    socket.onmessage = (event) => {
-      try {
-        const parsed = JSON.parse(String(event.data)) as { type?: string; threadId?: string };
-        if (parsed.type === 'message.created' && parsed.threadId === resolved) onChange();
-      } catch {
-        // A frame we cannot parse is not worth failing the subscription over.
-      }
-    };
-
-    socket.onerror = () => {
-      // Swallowed deliberately: a dropped socket must not surface as a chat error, and
-      // the next fetch will catch the client up.
-    };
-
-    return () => {
-      if (closed) return;
-      closed = true;
-      socket?.close();
-      socket = null;
-    };
-  }
-
   async sendMessage(threadId: string, body: string): Promise<RepositoryChatMessage | null> {
     const resolved = await this.resolveThread(threadId);
     const { message } = await apiRequest<{ message: ServerMessage }>(
@@ -618,40 +529,6 @@ export class RestRepository implements ZOZARRepository {
       { method: 'POST', body: JSON.stringify({ body }) },
     );
     return this.mapMessage(message);
-  }
-
-  async sendVoiceNote(threadId: string, artifact: VoiceNoteArtifact): Promise<void> {
-    const resolved = await this.resolveThread(threadId);
-
-    const presigned = await apiRequest<{ key: string; uploadUrl: string }>('/v1/uploads', {
-      method: 'POST',
-      body: JSON.stringify({
-        kind: 'voice-note',
-        contentType: artifact.mimeType,
-        threadId: resolved,
-      }),
-    });
-
-    // Straight to S3, so the Lambda never buffers the recording.
-    await uploadToPresignedUrl(presigned.uploadUrl, artifact.uri, artifact.mimeType);
-
-    await apiRequest('/v1/uploads/voice-note', {
-      method: 'POST',
-      body: JSON.stringify({
-        key: presigned.key,
-        durationSeconds: Math.max(1, Math.round(artifact.durationSeconds)),
-      }),
-    });
-  }
-
-  async upsertDeviceToken(registration: PushTokenRegistration): Promise<void> {
-    await apiRequest('/v1/device-tokens', {
-      method: 'POST',
-      body: JSON.stringify({
-        token: registration.nativeDeviceToken,
-        platform: registration.platform,
-      }),
-    });
   }
 }
 

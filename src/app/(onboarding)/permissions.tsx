@@ -1,34 +1,54 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppState, StyleSheet, Text, View } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 
 import { Touchable } from '@/components/motion';
-import { Icon, Icons, PrimaryButton, RowMark, Screen, useZOZARTheme } from '@/components/zo-zar-ui';
+import { BackButton, Icon, Icons, PrimaryButton, RowMark, Screen, useZOZARTheme } from '@/components/zo-zar-ui';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { IconSize, Radius, Spacing, Type, type Theme } from '@/constants/theme';
-import { getWakePermissionStatus, requestWakePermissionStep, type WakePermissionStatus, type WakePermissionStep } from '@/services/permission-onboarding';
+import { getWakePermissionStatus, isAllowed, requestWakePermissionStep, type WakePermissionStatus, type WakePermissionStep } from '@/services/permission-onboarding';
 
-type StepId = Exclude<WakePermissionStep, null>;
+type Step = { id: WakePermissionStep; key: 'notifications' | 'exactAlarm' | 'fullScreen' | 'doNotDisturb'; title: string; detail: string };
 
-const permissionSteps: { id: StepId; title: string; detail: string }[] = [
-  { id: 'notifications', title: 'Notifications', detail: 'See wake reminders and trusted-person updates.' },
-  { id: 'exact-alarm', title: 'Precise wake alarms', detail: 'Schedule your alarm at the exact minute you choose.' },
-  { id: 'do-not-disturb', title: 'Ring through Do Not Disturb', detail: 'Let only the dedicated wake alarm ring when your phone is quiet.' },
+/** An alarm cannot do its job without these two. */
+const NEEDED: Step[] = [
+  { id: 'notifications', key: 'notifications', title: 'Notifications', detail: 'Puts a ringing alarm on your screen, where you can stop it. Also used for reminders you plan.' },
+  { id: 'exact-alarm', key: 'exactAlarm', title: 'Precise wake alarms', detail: 'Lets your alarm ring at the exact minute you choose.' },
 ];
+
+/** These make a ringing alarm easier to reach. It rings without them. */
+const HELPFUL: Step[] = [
+  { id: 'full-screen', key: 'fullScreen', title: 'Open over the lock screen', detail: 'Without this your alarm still rings, but you have to open it from its notification.' },
+  { id: 'do-not-disturb', key: 'doNotDisturb', title: 'Show during Do Not Disturb', detail: 'Helps the ringing screen appear while Do Not Disturb is on. Whether alarms make a sound then is up to your phone’s Do Not Disturb settings.' },
+];
+
+function stepAllowed(status: WakePermissionStatus, step: Step): boolean {
+  return isAllowed(status[step.key]) && !(step.id === 'notifications' && status.alarmCategoryOff);
+}
 
 export default function PermissionsScreen() {
   const { theme } = useZOZARTheme();
   const local = useMemo(() => makeStyles(theme), [theme]);
-  const { completePermissionSetup } = useZOZARStore();
+  const { completePermissionSetup, permissionsSetupComplete, wakePlans } = useZOZARStore();
+  // Opened again later from an alarm or the account menu, rather than while setting up.
+  const [reviewing] = useState(permissionsSetupComplete);
   const [status, setStatus] = useState<WakePermissionStatus | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  /** The step whose settings page did not open. Allowing it by hand answers the message. */
+  const failedStep = useRef<Step | null>(null);
+  const granting = useRef(false);
+
   const refresh = useCallback(async () => {
     try {
       setChecking(true);
-      setError(null);
-      setStatus(await getWakePermissionStatus());
+      const next = await getWakePermissionStatus();
+      setStatus(next);
+      if (failedStep.current && stepAllowed(next, failedStep.current)) {
+        failedStep.current = null;
+        setError(null);
+      }
     } catch (caught) {
       setStatus(null);
       setError(caught instanceof Error ? caught.message : 'ZO-ZAR could not check Android permissions.');
@@ -49,33 +69,28 @@ export default function PermissionsScreen() {
     return () => subscription.remove();
   }, [refresh]);
 
-  const isComplete = (id: StepId) => {
-    if (!status) return false;
-    if (id === 'notifications') return status.notifications === 'granted' || status.notifications === 'not-applicable';
-    if (id === 'exact-alarm') return status.exactAlarm === 'granted' || status.exactAlarm === 'not-applicable';
-    return status.doNotDisturb === 'granted' || status.doNotDisturb === 'not-applicable';
-  };
-  const ready = Boolean(
-    status?.readyForWake &&
-      (status.exactAlarm === 'granted' || status.exactAlarm === 'not-applicable') &&
-      (status.doNotDisturb === 'granted' || status.doNotDisturb === 'not-applicable'),
-  );
+  const ready = Boolean(status?.readyForWake);
+  const neededCount = status ? NEEDED.filter((step) => stepAllowed(status, step)).length : 0;
 
-  function exactAlarmDetail() {
-    if (!status) return 'Checking Android exact-alarm access. Continue stays disabled until it is confirmed.';
-    if (status.exactAlarm === 'granted') return 'Android confirmed exact-alarm access. Your wake can fire at the exact minute you choose.';
-    if (status.exactAlarm === 'not-granted') return 'Android has not granted exact-alarm access yet. Allow ZO-ZAR in Settings so your wake can fire at the exact minute you choose.';
-    if (status.exactAlarm === 'unknown') return 'ZO-ZAR could not verify exact-alarm access because the native check is unavailable or failed. Continue stays disabled until Android reports access.';
-    return 'Schedule your alarm at the exact minute you choose.';
-  }
-
-  async function grant(id: StepId) {
-    await requestWakePermissionStep(id).catch(() => undefined);
+  async function grant(step: Step) {
+    // Android refuses a second page while the first is opening, which is not a failure.
+    if (granting.current) return;
+    granting.current = true;
+    failedStep.current = null;
+    setError(null);
+    try {
+      await requestWakePermissionStep(step.id);
+    } catch {
+      failedStep.current = step;
+      setError(`That Android settings page did not open. Open your phone’s Settings, find ZO-ZAR under Apps, and allow “${step.title}” there.`);
+    } finally {
+      granting.current = false;
+    }
     await refresh();
   }
 
-  function continueToApp() {
-    if (!ready) return;
+  function finish() {
+    setError(null);
     completePermissionSetup()
       .then(() => router.replace('/welcome' as never))
       .catch((caught: unknown) => {
@@ -83,89 +98,84 @@ export default function PermissionsScreen() {
       });
   }
 
-  /** "not-applicable" means this Android version does not ask, which is not the same as
-   * the person having allowed it. */
-  const notNeeded = (id: StepId) => {
-    if (!status) return false;
-    if (id === 'notifications') return status.notifications === 'not-applicable';
-    if (id === 'exact-alarm') return status.exactAlarm === 'not-applicable';
-    return status.doNotDisturb === 'not-applicable';
-  };
+  // Alarms saved in the account are set on this phone when they load, whatever is chosen here.
+  const alarmOn = wakePlans.some((plan) => plan.status === 'Active');
+  const withoutAlarms = !alarmOn
+    ? 'You can still look out for other people. You cannot turn on an alarm until both are allowed.'
+    : status && isAllowed(status.exactAlarm)
+      ? 'You already have an alarm on. It can still ring on this phone, and you would have to open ZO-ZAR to stop it. You can turn it off in Wake.'
+      : 'You already have an alarm on. It may not ring on this phone. You can turn it off in Wake.';
 
-  const doneCount = permissionSteps.filter((step) => isComplete(step.id)).length;
+  const renderStep = (step: Step, number: number) => {
+    const access = status?.[step.key];
+    const allowed = status !== null && stepAllowed(status, step);
+    // "not-applicable" means this Android version does not ask, which is not the same as the
+    // person having allowed it.
+    const state = !access
+      ? 'Checking'
+      : access === 'not-applicable'
+        ? 'Not needed on this phone'
+        : allowed
+          ? 'Allowed on this phone'
+          : access === 'unknown'
+            ? 'ZO-ZAR could not check this'
+            : access === 'granted'
+              ? 'Allowed, but “ZO-ZAR wake alarm” is turned off'
+              : 'Not allowed yet';
+    // Only the first question for notifications is asked inside the app.
+    const action = access === 'can-ask' ? 'Allow notifications' : 'Open Android settings';
+    return (
+      <View key={step.id} style={local.block}>
+        <View accessible accessibilityLabel={`${step.title}. ${state}. ${step.detail}`} style={local.blockHead}>
+          {allowed ? <RowMark icon={Icons.check} active /> : <RowMark letter={String(number)} />}
+          <View style={local.blockCopy}>
+            <Text style={local.blockTitle}>{step.title}</Text>
+            <Text style={local.blockDetail}>{step.detail}</Text>
+            <Text style={local.state}>{state}</Text>
+          </View>
+        </View>
+
+        {access && !allowed ? (
+          <Touchable
+            accessibilityRole="button"
+            accessibilityLabel={access === 'can-ask' ? action : `${action} for ${step.title.toLowerCase()}`}
+            onPress={() => void grant(step)}
+            rippleColor={theme.line}
+            style={local.blockAction}
+          >
+            <Text style={local.blockActionText}>{action}</Text>
+            <Icon as={Icons.chevronRight} size={IconSize.md} color={theme.textSecondary} />
+          </Touchable>
+        ) : null}
+      </View>
+    );
+  };
 
   return (
     <Screen bottomInset>
+      {reviewing ? <BackButton label="Back" /> : null}
       <View style={local.intro}>
         <Text accessibilityRole="header" style={local.title}>
-          Let your alarm keep its promise.
+          {reviewing ? 'Alarm permissions' : 'Let your alarm keep its promise.'}
         </Text>
         <Text style={local.lede}>
-          Android asks you to approve each of these yourself. ZO-ZAR checks the real status on this phone every time you come back.
+          Android asks you to approve each of these yourself. ZO-ZAR checks them on this phone every time you come back.
         </Text>
       </View>
 
-      <View style={local.notice}>
-        <Icon as={Icons.shield} size={IconSize.md} color={theme.textSecondary} />
-        <View style={local.noticeCopy}>
-          <Text style={local.noticeTitle}>Only the wake alarm is urgent</Text>
-          <Text style={local.noticeText}>Chat, voice notes and ordinary reminders stay quiet and never ring through Do Not Disturb.</Text>
-        </View>
-      </View>
-
-      <Text style={local.progress} accessibilityLiveRegion="polite">
-        {status ? `${doneCount} of ${permissionSteps.length} ready` : 'Checking this phone'}
+      <Text accessibilityRole="header" style={local.group}>
+        Needed for alarms
       </Text>
+      <Text style={local.progress} accessibilityLiveRegion="polite">
+        {status ? `${neededCount} of ${NEEDED.length} ready` : 'Checking this phone'}
+      </Text>
+      <View style={local.list}>{NEEDED.map((step, index) => renderStep(step, index + 1))}</View>
 
-      <View style={local.list}>
-        {permissionSteps.map((step, index) => {
-          const complete = isComplete(step.id);
-          const doneLabel = notNeeded(step.id) ? 'Not needed on this phone' : 'Allowed on this phone';
-          const unknown = step.id === 'exact-alarm' && status?.exactAlarm === 'unknown';
-          const detail = step.id === 'exact-alarm' ? exactAlarmDetail() : step.detail;
-          return (
-            <View key={step.id} style={local.block}>
-              <View
-                accessible
-                accessibilityLabel={`${step.title}, ${complete ? doneLabel.toLowerCase() : 'not allowed yet'}. ${detail}`}
-                style={local.blockHead}
-              >
-                {complete ? <RowMark icon={Icons.check} active /> : <RowMark letter={String(index + 1)} />}
-                <View style={local.blockCopy}>
-                  <Text style={local.blockTitle}>{step.title}</Text>
-                  <Text style={local.blockDetail}>{detail}</Text>
-                  {complete ? <Text style={local.allowed}>{doneLabel}</Text> : null}
-                </View>
-              </View>
-
-              {!complete ? (
-                <Touchable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Open Android settings for ${step.title.toLowerCase()}`}
-                  onPress={() => void grant(step.id)}
-                  rippleColor={theme.line}
-                  style={local.blockAction}
-                >
-                  <Text style={local.blockActionText}>Open Android settings</Text>
-                  <Icon as={Icons.chevronRight} size={IconSize.md} color={theme.textSecondary} />
-                </Touchable>
-              ) : null}
-              {unknown ? (
-                <Touchable
-                  accessibilityRole="button"
-                  accessibilityLabel="Check exact-alarm access again"
-                  onPress={() => void refresh()}
-                  rippleColor={theme.line}
-                  style={local.blockAction}
-                >
-                  <Text style={local.blockActionText}>Check exact-alarm access again</Text>
-                  <Icon as={Icons.refresh} size={IconSize.md} color={theme.textSecondary} />
-                </Touchable>
-              ) : null}
-            </View>
-          );
-        })}
-      </View>
+      <Text accessibilityRole="header" style={local.group}>
+        Worth allowing
+      </Text>
+      <Text style={local.progress}>Your alarm rings without these.</Text>
+      <View style={local.list}>{HELPFUL.map((step, index) => renderStep(step, NEEDED.length + index + 1))}</View>
 
       {error ? (
         <View style={local.errorBox}>
@@ -175,18 +185,33 @@ export default function PermissionsScreen() {
         </View>
       ) : null}
 
-      <PrimaryButton label="Continue to ZO-ZAR" onPress={continueToApp} disabled={!ready} busy={checking} />
-      {!ready ? (
-        <Touchable
-          accessibilityRole="button"
-          accessibilityLabel="Check permissions again"
-          onPress={() => void refresh()}
-          rippleColor={theme.surfaceStrong}
-          style={local.recheck}
-        >
-          <Text style={local.recheckText}>Check permissions again</Text>
-        </Touchable>
-      ) : null}
+      {reviewing ? null : <PrimaryButton label="Continue to ZO-ZAR" onPress={finish} disabled={!ready} busy={checking} />}
+      {ready ? null : (
+        <>
+          <Touchable
+            accessibilityRole="button"
+            accessibilityLabel="Check permissions again"
+            onPress={() => { setError(null); void refresh(); }}
+            rippleColor={theme.surfaceStrong}
+            style={local.recheck}
+          >
+            <Text style={local.recheckText}>Check permissions again</Text>
+          </Touchable>
+          {reviewing ? null : (
+            <Touchable
+              accessibilityRole="button"
+              accessibilityLabel="Continue without alarms"
+              accessibilityHint={withoutAlarms}
+              onPress={finish}
+              rippleColor={theme.surfaceStrong}
+              style={local.recheck}
+            >
+              <Text style={local.recheckText}>Continue without alarms</Text>
+              <Text style={local.skipDetail}>{withoutAlarms}</Text>
+            </Touchable>
+          )}
+        </>
+      )}
     </Screen>
   );
 }
@@ -197,20 +222,8 @@ const makeStyles = (theme: Theme) =>
     title: { ...Type.title, color: theme.text },
     lede: { ...Type.body, color: theme.textSecondary, marginTop: Spacing.md },
 
-    notice: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      gap: Spacing.md,
-      paddingVertical: Spacing.lg,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderColor: theme.line,
-    },
-    noticeCopy: { flex: 1 },
-    noticeTitle: { ...Type.callout, fontSize: 16, color: theme.text },
-    noticeText: { ...Type.body, color: theme.textSecondary, marginTop: Spacing.xs },
-
-    progress: { ...Type.label, color: theme.textSecondary, marginTop: Spacing.xl, marginBottom: Spacing.md },
+    group: { ...Type.heading, color: theme.text },
+    progress: { ...Type.label, color: theme.textSecondary, marginTop: Spacing.xs, marginBottom: Spacing.md },
 
     list: { gap: Spacing.md, marginBottom: Spacing.xl },
     block: {
@@ -223,7 +236,7 @@ const makeStyles = (theme: Theme) =>
     blockCopy: { flex: 1, minWidth: 0 },
     blockTitle: { ...Type.callout, fontSize: 16, color: theme.text, marginTop: Spacing.sm },
     blockDetail: { ...Type.body, color: theme.textSecondary, marginTop: Spacing.xs },
-    allowed: { ...Type.callout, color: theme.text, marginTop: Spacing.sm },
+    state: { ...Type.callout, color: theme.text, marginTop: Spacing.sm },
     blockAction: {
       minHeight: 48,
       borderRadius: Radius.button,
@@ -252,7 +265,10 @@ const makeStyles = (theme: Theme) =>
       alignItems: 'center',
       justifyContent: 'center',
       marginTop: Spacing.sm,
+      paddingVertical: Spacing.sm,
+      paddingHorizontal: Spacing.lg,
       borderRadius: Radius.row,
     },
     recheckText: { ...Type.action, color: theme.textSecondary },
+    skipDetail: { ...Type.caption, color: theme.subtle, textAlign: 'center', marginTop: Spacing.xs },
   });

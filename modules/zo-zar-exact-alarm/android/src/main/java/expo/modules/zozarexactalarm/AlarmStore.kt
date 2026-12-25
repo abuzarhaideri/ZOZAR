@@ -1,60 +1,94 @@
 package expo.modules.zozarexactalarm
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.UserManager
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * What this phone knows about its alarms, without the app or the network.
+ *
+ * Three records: every alarm and its next trigger, the rings going off right now, and the
+ * confirmations and snoozes the app has not yet sent.
+ *
+ * They live in device-protected storage, which is readable before the first unlock after a
+ * restart. In ordinary storage a phone that updated itself overnight could not see its
+ * alarms until someone unlocked it, which is what the alarm was meant to make them do. It
+ * also keeps them out of backups, which would otherwise restore alarms Android never set.
+ */
 internal object AlarmStore {
   private const val PREFS = "zo_zar_native_alarms_v1"
   private const val ALARMS = "alarms"
-  private const val LAUNCH = "launch_alarm"
+  private const val RINGING = "ringing"
   private const val EVENTS = "pending_events"
 
-  private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+  @Volatile private var migrated = false
 
-  fun all(context: Context): MutableMap<String, JSONObject> {
-    val root = JSONObject(prefs(context).getString(ALARMS, "{}") ?: "{}")
-    val result = mutableMapOf<String, JSONObject>()
-    root.keys().forEach { key -> result[key] = root.getJSONObject(key) }
-    return result
+  private fun prefs(context: Context): SharedPreferences {
+    if (context.isDeviceProtectedStorage) return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val protectedContext = context.createDeviceProtectedStorageContext()
+    if (!migrated && context.getSystemService(UserManager::class.java)?.isUserUnlocked != false) {
+      migrated = true
+      protectedContext.moveSharedPreferencesFrom(context, PREFS)
+    }
+    return protectedContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
   }
+
+  @Synchronized fun all(context: Context): MutableMap<String, JSONObject> = readMap(context, ALARMS)
 
   fun get(context: Context, id: String): JSONObject? = all(context)[id]
 
-  fun put(context: Context, alarm: JSONObject) {
-    val alarms = all(context)
-    alarms[alarm.getString("alarmId")] = alarm
-    write(context, alarms)
+  @Synchronized fun put(context: Context, alarm: JSONObject) {
+    writeMap(context, ALARMS, all(context).apply { put(alarm.getString("alarmId"), alarm) })
   }
 
-  fun remove(context: Context, id: String) {
-    val alarms = all(context)
-    alarms.remove(id)
-    write(context, alarms)
+  @Synchronized fun remove(context: Context, id: String) {
+    writeMap(context, ALARMS, all(context).apply { remove(id) })
   }
 
-  fun setLaunch(context: Context, alarm: JSONObject?) {
-    prefs(context).edit().putString(LAUNCH, alarm?.toString()).apply()
+  /** Rings in progress, oldest first. Each is a snapshot taken when it went off. */
+  @Synchronized fun ringing(context: Context): List<JSONObject> =
+    readMap(context, RINGING).values.sortedBy { it.optLong(AlarmScheduler.RING_STARTED_AT) }
+
+  fun ringing(context: Context, id: String): JSONObject? = ringing(context).find { it.optString("alarmId") == id }
+
+  @Synchronized fun putRinging(context: Context, ring: JSONObject) {
+    writeMap(context, RINGING, readMap(context, RINGING).apply { put(ring.getString("alarmId"), ring) })
   }
 
-  fun launch(context: Context): JSONObject? {
-    val value = prefs(context).getString(LAUNCH, null) ?: return null
-    return runCatching { JSONObject(value) }.getOrNull()
+  @Synchronized fun removeRinging(context: Context, id: String) {
+    writeMap(context, RINGING, readMap(context, RINGING).apply { remove(id) })
   }
 
-  fun addEvent(context: Context, type: String, alarm: JSONObject) {
-    val events = pendingEvents(context)
-    events.put(JSONObject().put("eventId", "${type}-${System.currentTimeMillis()}").put("type", type).put("alarmId", alarm.optString("alarmId")).put("occurrenceId", alarm.optString("occurrenceId")).put("createdAtMillis", System.currentTimeMillis()))
-    prefs(context).edit().putString(EVENTS, events.toString()).apply()
+  @Synchronized fun addEvent(context: Context, type: String, ring: JSONObject) {
+    val now = System.currentTimeMillis()
+    val alarmId = ring.optString("alarmId")
+    val events = pendingEvents(context).put(
+      JSONObject()
+        .put("eventId", "$type-$alarmId-$now")
+        .put("type", type)
+        .put("alarmId", alarmId)
+        .put(AlarmScheduler.RING_SCHEDULED_FOR, ring.optLong(AlarmScheduler.RING_SCHEDULED_FOR, now))
+        .put("createdAtMillis", now),
+    )
+    prefs(context).edit().putString(EVENTS, events.toString()).commit()
   }
 
-  fun pendingEvents(context: Context): JSONArray = runCatching { JSONArray(prefs(context).getString(EVENTS, "[]")) }.getOrElse { JSONArray() }
+  @Synchronized fun pendingEvents(context: Context): JSONArray =
+    runCatching { JSONArray(prefs(context).getString(EVENTS, "[]")) }.getOrElse { JSONArray() }
 
-  fun acknowledgeEvent(context: Context, eventId: String) {
+  @Synchronized fun acknowledgeEvent(context: Context, eventId: String) {
     val current = pendingEvents(context)
     val next = JSONArray()
-    for (index in 0 until current.length()) if (current.getJSONObject(index).optString("eventId") != eventId) next.put(current.getJSONObject(index))
-    prefs(context).edit().putString(EVENTS, next.toString()).apply()
+    for (index in 0 until current.length()) {
+      if (current.getJSONObject(index).optString("eventId") != eventId) next.put(current.getJSONObject(index))
+    }
+    prefs(context).edit().putString(EVENTS, next.toString()).commit()
+  }
+
+  @Synchronized fun clear(context: Context) {
+    prefs(context).edit().clear().commit()
   }
 
   fun fromMap(payload: Map<String, Any?>): JSONObject = JSONObject().apply {
@@ -81,9 +115,18 @@ internal object AlarmStore {
     return result
   }
 
-  private fun write(context: Context, alarms: Map<String, JSONObject>) {
+  private fun readMap(context: Context, key: String): MutableMap<String, JSONObject> {
+    val root = runCatching { JSONObject(prefs(context).getString(key, "{}") ?: "{}") }.getOrElse { JSONObject() }
+    val result = mutableMapOf<String, JSONObject>()
+    root.keys().forEach { id -> root.optJSONObject(id)?.let { result[id] = it } }
+    return result
+  }
+
+  // commit, not apply: a receiver's process can be killed as soon as it returns, and an
+  // alarm that was never written to disk is an alarm that does not ring.
+  private fun writeMap(context: Context, key: String, values: Map<String, JSONObject>) {
     val root = JSONObject()
-    alarms.forEach { (key, value) -> root.put(key, value) }
-    prefs(context).edit().putString(ALARMS, root.toString()).apply()
+    values.forEach { (id, value) -> root.put(id, value) }
+    prefs(context).edit().putString(key, root.toString()).commit()
   }
 }
