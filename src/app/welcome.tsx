@@ -1,4 +1,4 @@
-import { router } from 'expo-router';
+import { Redirect, router } from 'expo-router';
 import { useMemo } from 'react';
 import { ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -8,13 +8,14 @@ import { NightSky } from '@/components/night-sky';
 import { useZOZARStore } from '@/components/zo-zar-store';
 import { PrimaryButton, useZOZARTheme } from '@/components/zo-zar-ui';
 import { Radius, Spacing, Type, type Theme } from '@/constants/theme';
+import { nextRing } from '@/lib/alarm-schedule';
 import {
+  MINUTES_PER_DAY,
   clockParts,
   dayPart,
   describeDuration,
+  longDate,
   minutesOf,
-  minutesUntil,
-  nowMinutes,
   speakDuration,
 } from '@/lib/time';
 import { ZozarMark } from '@/components/zozar-mark';
@@ -44,56 +45,63 @@ const greetingFor: Record<ReturnType<typeof dayPart>, string> = {
 export default function WelcomeRoute() {
   const { theme } = useZOZARTheme();
   const local = useMemo(() => makeStyles(theme), [theme]);
-  const { userName, wakePlans, members, deviceSchedule } = useZOZARStore();
+  const { userName, wakePlans, members, deviceSchedule, session, sessionHydrated, alarmsKnown, hydrationError, isHydrating } = useZOZARStore();
 
   const firstName = (userName || '').trim().split(/\s+/)[0];
 
   const wake = useMemo(
-    () => wakePlans.find((plan) => plan.status === 'Active' && !plan.isEmpty) ?? null,
+    () =>
+      wakePlans
+        .filter((plan) => plan.status === 'Active' && !plan.isEmpty)
+        .sort((a, b) => (nextRing(a)?.getTime() ?? Infinity) - (nextRing(b)?.getTime() ?? Infinity))[0] ?? null,
     [wakePlans],
   );
 
-  // The server notifies only the person whose connection is attached to this alarm, so
+  // Only the person whose connection is attached to this alarm can see it missed, so
   // that is the only person this screen may name as protection. Anyone else accepted is
   // in the circle but not on this alarm.
-  const linked = wake?.circleId ? members.find((member) => member.circleId === wake.circleId) : undefined;
-  const accepted = linked?.status === 'Accepted' ? linked : undefined;
-  const pending = linked?.status === 'Pending' ? linked : undefined;
+  const accepted = wake?.circleId ? members.find((member) => member.circleId === wake.circleId) : undefined;
   const someoneAccepted = members.find((member) => member.status === 'Accepted');
+  const pending = someoneAccepted ? undefined : members.find((member) => member.status === 'Pending' && member.relationship === 'outgoing');
 
   const now = new Date();
   const greeting = firstName ? `${greetingFor[dayPart(now.getHours())]}, ${firstName}.` : `${greetingFor[dayPart(now.getHours())]}.`;
   const wakeMinutes = wake ? minutesOf(wake.time) : null;
   const time = wakeMinutes === null ? null : clockParts(wakeMinutes);
-  const untilWake = wakeMinutes === null ? null : minutesUntil(wakeMinutes, nowMinutes(now));
+  const next = wake ? nextRing(wake, now) : null;
+  const untilWake = next ? Math.round((next.getTime() - now.getTime()) / 60_000) : null;
   const schedule = wake ? deviceSchedule[wake.id]?.status : undefined;
 
   // "From now" is the planned gap to the alarm, never a claim about sleep.
   const beneath = (() => {
-    if (untilWake === null) return 'No alarm is set for tomorrow.';
+    if (!alarmsKnown) return hydrationError && !isHydrating ? 'Your alarms did not load.' : 'Checking your alarms.';
+    if (!next || untilWake === null) return wake ? 'The date of this alarm has passed.' : 'No alarm is set for tomorrow.';
+    if (untilWake >= MINUTES_PER_DAY) return `${longDate(next)}.`;
     if (untilWake < 60) return `In ${describeDuration(untilWake)}.`;
     return `${describeDuration(untilWake)} from now.`;
   })();
   const beneathSpoken =
-    untilWake === null ? beneath : untilWake < 60 ? `In ${speakDuration(untilWake)}.` : `${speakDuration(untilWake)} from now.`;
+    untilWake === null || untilWake >= MINUTES_PER_DAY ? beneath : untilWake < 60 ? `In ${speakDuration(untilWake)}.` : `${speakDuration(untilWake)} from now.`;
 
   // Only the native module's own confirmation counts as scheduled; anything else is
   // stated, not hidden, because this is the screen people glance at before sleeping.
   const scheduleNote =
     wake && schedule === 'error'
-      ? 'This alarm could not be set on this phone. Open it from Wake to try again.'
+      ? 'This alarm is not ready on this phone. Open Wake to see why.'
       : wake && schedule !== 'scheduled'
         ? 'Not confirmed on this phone yet.'
         : null;
 
   const first = (name: string) => name.trim().split(/\s+/)[0];
   const promise = accepted
-    ? `${first(accepted.name)} hears about it if you sleep through.`
+    ? `${first(accepted.name)} can see in ZO-ZAR if you sleep through.`
     : pending
-      ? `Your invitation to ${first(pending.name)} is still waiting. Nobody is notified yet.`
+      ? `Your invitation to ${first(pending.name)} is still waiting. Nobody can see if you sleep through yet.`
       : wake && someoneAccepted
-        ? `Nobody is notified if you sleep through this alarm yet. You can add ${first(someoneAccepted.name)} to it from Wake.`
-        : 'Nobody is notified if you sleep through yet.';
+        ? `Nobody can see if you sleep through this alarm yet. You can add ${first(someoneAccepted.name)} to it from Wake.`
+        : 'Nobody can see if you sleep through yet.';
+
+  if (sessionHydrated && !session) return <Redirect href={'/sign-in' as never} />;
 
   return (
     <SafeAreaView style={[local.safe, { backgroundColor: theme.background }]} edges={['top', 'bottom', 'left', 'right']}>
@@ -138,9 +146,11 @@ export default function WelcomeRoute() {
 
           {scheduleNote ? <Text style={local.note}>{scheduleNote}</Text> : null}
 
-          <View style={local.promiseCard}>
-            <Text style={local.promise}>{promise}</Text>
-          </View>
+          {alarmsKnown ? (
+            <View style={local.promiseCard}>
+              <Text style={local.promise}>{promise}</Text>
+            </View>
+          ) : null}
         </Arrive>
 
         {/*

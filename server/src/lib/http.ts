@@ -18,7 +18,6 @@ export type AppEnv = {
 export type ApiErrorCode =
   | 'invalid_request'
   | 'invalid_credentials'
-  | 'password_reset_required'
   | 'email_taken'
   | 'unauthorized'
   | 'forbidden'

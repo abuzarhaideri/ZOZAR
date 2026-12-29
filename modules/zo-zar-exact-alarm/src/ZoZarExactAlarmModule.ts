@@ -1,11 +1,10 @@
 import { requireOptionalNativeModule } from 'expo-modules-core';
 
 export type ExactAlarmStatus = 'granted' | 'not-granted';
-export type FullScreenAlarmStatus = 'granted' | 'not-granted' | 'unknown';
+export type AccessStatus = 'granted' | 'not-granted' | 'unknown';
 
 export type NativeAlarmPayload = {
   alarmId: string;
-  occurrenceId?: string | null;
   triggerAtMillis: number;
   title: string;
   difficulty: 'Easy' | 'Medium' | 'Hard';
@@ -14,19 +13,38 @@ export type NativeAlarmPayload = {
   hour: number;
   minute: number;
   weekdays: number[];
+  /** "YYYY-MM-DD" for a one-time alarm, so it can keep its wall-clock time across zones. */
+  localDate?: string | null;
+  /** A sound check: it reports nothing and is never treated as a wake. */
+  isTest?: boolean;
   snoozeCount?: number;
 };
-export type NativeAlarmEvent = { eventId: string; type: 'snoozed' | 'completed'; alarmId: string; occurrenceId: string; createdAtMillis: number };
+export type ScheduledNativeAlarm = NativeAlarmPayload & {
+  /** Set while a late or snoozed ring is pending: the time it was first due. */
+  ringScheduledForMillis?: number;
+  /** Whether Android really holds this alarm right now. */
+  armed: boolean;
+};
+/** Something that happened on the ringing screen and has not been sent yet. The alarm id is
+ * the plan id; with the time it was due, that names one ring. Events queued by older
+ * builds have no `ringScheduledForMillis`. */
+export type NativeAlarmEvent = { eventId: string; type: 'snoozed' | 'completed'; alarmId: string; ringScheduledForMillis?: number; createdAtMillis: number };
 
 type ZoZarExactAlarmNativeModule = {
   getStatus: () => Promise<ExactAlarmStatus>;
-  getFullScreenAlarmStatus: () => Promise<FullScreenAlarmStatus>;
+  getFullScreenAlarmStatus: () => Promise<AccessStatus>;
+  getDoNotDisturbAccessStatus: () => Promise<AccessStatus>;
+  isAlarmCategoryOff: () => Promise<boolean>;
+  isSilencedByDoNotDisturb: () => Promise<boolean>;
   scheduleAlarm: (payload: NativeAlarmPayload) => Promise<void>;
   cancelAlarm: (alarmId: string) => Promise<void>;
   snoozeAlarm: (alarmId: string, minutes: number) => Promise<void>;
   completeAlarm: (alarmId: string) => Promise<void>;
-  getScheduledAlarms: () => Promise<NativeAlarmPayload[]>;
-  getLaunchAlarm: () => Promise<NativeAlarmPayload | null>;
+  cancelAllAlarms: () => Promise<void>;
+  restoreAlarms: () => Promise<void>;
+  getScheduledAlarms: () => Promise<ScheduledNativeAlarm[]>;
+  getRingingAlarmIds: () => Promise<string[]>;
+  openRingingAlarm: () => Promise<boolean>;
   getPendingEvents: () => Promise<NativeAlarmEvent[]>;
   acknowledgePendingEvent: (eventId: string) => Promise<void>;
 };
@@ -61,14 +79,27 @@ function requireModule() {
   return nativeModule;
 }
 
-export const getFullScreenAlarmStatus = () => requireModule().getFullScreenAlarmStatus();
+// These two are async so a missing module is a rejection the caller can handle, not a throw.
+export const getFullScreenAlarmStatus = async () => requireModule().getFullScreenAlarmStatus();
+/** Whether ZO-ZAR may show its alarm during Do Not Disturb. It says nothing about sound. */
+export const getDoNotDisturbAccessStatus = async () => requireModule().getDoNotDisturbAccessStatus();
+/** Whether the alarm's own category was turned off in Android's notification settings. */
+export const isAlarmCategoryOff = async () => requireModule().isAlarmCategoryOff();
+/** Whether Do Not Disturb would mute an alarm. Android lets no app override that. */
+export const isSilencedByDoNotDisturb = () => requireModule().isSilencedByDoNotDisturb();
 export const scheduleAlarm = (payload: NativeAlarmPayload) => requireModule().scheduleAlarm(payload);
 export const cancelAlarm = (alarmId: string) => requireModule().cancelAlarm(alarmId);
 export const snoozeAlarm = (alarmId: string, minutes = 5) => requireModule().snoozeAlarm(alarmId, minutes);
 export const completeAlarm = (alarmId: string) => requireModule().completeAlarm(alarmId);
 export const getScheduledAlarms = () => requireModule().getScheduledAlarms();
-export const getLaunchAlarm = () => requireModule().getLaunchAlarm();
+/** Stops and forgets every alarm, ring and unsent event. For signing out. */
+export const cancelAllAlarms = () => requireModule().cancelAllAlarms();
+/** Hands every stored alarm back to Android, which forgets them on a restart or force-stop. */
+export const restoreAlarms = () => requireModule().restoreAlarms();
+export const getRingingAlarmIds = () => requireModule().getRingingAlarmIds();
+/** Returns to the ringing screen if an alarm is sounding. False when none is. */
+export const openRingingAlarm = () => requireModule().openRingingAlarm();
 export const getPendingEvents = () => requireModule().getPendingEvents();
 export const acknowledgePendingEvent = (eventId: string) => requireModule().acknowledgePendingEvent(eventId);
 
-export default { getStatus, getFullScreenAlarmStatus, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, getScheduledAlarms, getLaunchAlarm, getPendingEvents, acknowledgePendingEvent };
+export default { getStatus, getFullScreenAlarmStatus, getDoNotDisturbAccessStatus, isAlarmCategoryOff, isSilencedByDoNotDisturb, scheduleAlarm, cancelAlarm, snoozeAlarm, completeAlarm, cancelAllAlarms, restoreAlarms, getScheduledAlarms, getRingingAlarmIds, openRingingAlarm, getPendingEvents, acknowledgePendingEvent };

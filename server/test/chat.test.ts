@@ -126,6 +126,37 @@ suite('chat routes', () => {
       expect(body.messages.map((m: any) => m.body)).toEqual(['first', 'second', 'third']);
     });
 
+    it('returns the newest messages once a conversation passes the limit', async () => {
+      const [raviRow] = await getDatabase().select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.email, 'ravi@example.com'));
+      const start = Date.now() - 3_600_000;
+      await getDatabase().insert(schema.messages).values(
+        Array.from({ length: 205 }, (_, index) => ({
+          threadId,
+          senderId: raviRow!.id,
+          type: 'text' as const,
+          body: `note ${index}`,
+          createdAt: new Date(start + index * 1000),
+          expiresAt: new Date(Date.now() + 86_400_000),
+        })),
+      );
+      await send(asha, 'the latest');
+
+      const { body } = await request(`/v1/chat/threads/${threadId}/messages`, { token: ravi });
+      expect(body.messages).toHaveLength(200);
+      expect(body.messages[0].body).toBe('note 6');
+      expect(body.messages.at(-1).body).toBe('the latest');
+    });
+
+    it('stops a removed person sending, and leaves the history readable', async () => {
+      await send(asha, 'before');
+      const { body } = await request('/v1/connections', { token: ravi });
+      await request(`/v1/connections/${body.connections[0].id}`, { method: 'DELETE', token: asha });
+
+      for (const token of [ravi, asha]) expect((await send(token, 'after')).status).toBe(403);
+      const history = await request(`/v1/chat/threads/${threadId}/messages`, { token: ravi });
+      expect(history.body.messages.map((message: { body: string }) => message.body)).toEqual(['before']);
+    });
+
     it('rejects an empty or whitespace-only message', async () => {
       expect((await send(asha, '')).status).toBe(400);
       expect((await send(asha, '    ')).status).toBe(400);

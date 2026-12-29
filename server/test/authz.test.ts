@@ -7,6 +7,8 @@ import {
   canReadThread,
   canRespondToConnection,
   canRevokeConnection,
+  canProtectWith,
+  canSeeMissedWake,
   canSendMessage,
   canonicalPair,
   isConnectionParty,
@@ -131,8 +133,14 @@ describe('chat threads', () => {
   });
 
   it('gates sending and retention on the same participation rule', () => {
-    expect(canSendMessage(stranger, thread)).toMatchObject({ allowed: false, reason: 'notFound' });
+    expect(canSendMessage(stranger, thread, true)).toMatchObject({ allowed: false, reason: 'notFound' });
+    expect(canSendMessage(invitee, thread, true)).toEqual({ allowed: true });
     expect(canChangeRetention(invitee, thread)).toEqual({ allowed: true });
+  });
+
+  it('keeps the history readable but closed once the two are no longer connected', () => {
+    expect(canSendMessage(invitee, thread, false)).toMatchObject({ allowed: false, reason: 'forbidden' });
+    expect(canReadThread(invitee, thread)).toEqual({ allowed: true });
   });
 
   it('hides a missing thread', () => {
@@ -170,5 +178,36 @@ describe('denial status mapping', () => {
     expect(statusForDenial('notFound')).toBe(404);
     expect(statusForDenial('forbidden')).toBe(403);
     expect(statusForDenial('conflict')).toBe(409);
+  });
+});
+
+describe('who may protect an alarm', () => {
+  const connection = (status: ConnectionRow['status']): ConnectionRow => ({
+    requesterId: owner.userId,
+    recipientId: invitee.userId,
+    recipientEmail: invitee.email,
+    status,
+  });
+
+  it('allows either side of an accepted connection', () => {
+    expect(canProtectWith(owner, connection('accepted'))).toEqual({ allowed: true });
+    expect(canProtectWith(invitee, connection('accepted'))).toEqual({ allowed: true });
+  });
+
+  it.each(['pending', 'declined', 'revoked'] as const)('refuses a %s connection', (status) => {
+    expect(canProtectWith(owner, connection(status))).toMatchObject({ allowed: false, reason: 'conflict' });
+  });
+
+  it('hides a connection between two other people', () => {
+    expect(canProtectWith(stranger, connection('accepted'))).toMatchObject({ allowed: false, reason: 'notFound' });
+    expect(canProtectWith(stranger, undefined)).toMatchObject({ allowed: false, reason: 'notFound' });
+  });
+});
+
+describe('who may see a missed wake', () => {
+  it('is only the person asked, and only while connected', () => {
+    expect(canSeeMissedWake(invitee, { alertedId: invitee.userId }, true)).toEqual({ allowed: true });
+    expect(canSeeMissedWake(invitee, { alertedId: invitee.userId }, false)).toMatchObject({ allowed: false });
+    expect(canSeeMissedWake(stranger, { alertedId: invitee.userId }, true)).toMatchObject({ allowed: false });
   });
 });

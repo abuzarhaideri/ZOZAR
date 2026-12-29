@@ -74,9 +74,70 @@ suite('connection routes', () => {
         relationship: 'outgoing',
         recipientEmail: RAVI,
       });
-      // Resolved immediately because Ravi already has an account.
-      expect(response.body.connection.recipientId).toBeTruthy();
-      expect(response.body.connection.recipientDisplayName).toBe('ravi');
+    });
+
+    it('answers the same whether or not the address has an account', async () => {
+      // Otherwise inviting an address would tell anyone who is behind it.
+      const shape = ({ id: _id, createdAt: _c, updatedAt: _u, recipientEmail: _e, ...rest }: Record<string, unknown>) => rest;
+      const known = await invite(asha, RAVI);
+      const unknown = await invite(asha, NOBODY);
+      expect(known.status).toBe(unknown.status);
+      expect(shape(known.body.connection)).toEqual(shape(unknown.body.connection));
+      expect(JSON.stringify(known.body)).not.toContain('"ravi"');
+    });
+
+    it('hides the name on invitations stored before this rule, in the list and by id', async () => {
+      const { body } = await invite(asha, RAVI);
+      const [raviRow] = await getDatabase().select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.email, RAVI));
+      await getDatabase()
+        .update(schema.connections)
+        .set({ recipientId: raviRow!.id, recipientDisplayName: 'ravi' })
+        .where(eq(schema.connections.id, body.connection.id));
+
+      const list = await request('/v1/connections', { token: asha });
+      const one = await request(`/v1/connections/${body.connection.id}`, { token: asha });
+      for (const seen of [list.body.connections[0], one.body.connection]) {
+        expect(seen).toMatchObject({ recipientId: null, recipientDisplayName: null });
+      }
+    });
+
+    it('still hides the name after a refusal, and shows it once accepted', async () => {
+      const { body } = await invite(asha, RAVI);
+      const respond = (accept: boolean) =>
+        request(`/v1/connections/${body.connection.id}/respond`, { method: 'POST', token: ravi, body: JSON.stringify({ accept }) });
+      await respond(false);
+      const refused = await request('/v1/connections', { token: asha });
+      expect(refused.body.connections[0]).toMatchObject({ status: 'declined', recipientId: null, recipientDisplayName: null });
+
+      await invite(asha, RAVI);
+      await respond(true);
+      const accepted = await request('/v1/connections', { token: asha });
+      expect(accepted.body.connections[0]).toMatchObject({ status: 'accepted', recipientDisplayName: 'ravi' });
+    });
+
+    it.each([
+      ['they declined', async (id: string) => { await request(`/v1/connections/${id}/respond`, { method: 'POST', token: ravi, body: JSON.stringify({ accept: false }) }); }],
+      ['the invitation was cancelled', async (id: string) => { await request(`/v1/connections/${id}`, { method: 'DELETE', token: asha }); }],
+      ['they had accepted and were removed', async (id: string) => {
+        await request(`/v1/connections/${id}/respond`, { method: 'POST', token: ravi, body: JSON.stringify({ accept: true }) });
+        await request(`/v1/connections/${id}`, { method: 'DELETE', token: asha });
+      }],
+    ])('can invite someone again after %s, and they must agree again', async (_when, end) => {
+      const first = await invite(asha, RAVI);
+      await end(first.body.connection.id);
+
+      const again = await invite(asha, 'RAVI@example.com');
+      expect(again.status).toBe(201);
+      expect(again.body.connection).toMatchObject({ status: 'pending', recipientId: null });
+      expect((await invite(asha, RAVI)).status).toBe(409);
+
+      const raviSees = await request('/v1/connections', { token: ravi });
+      expect(raviSees.body.connections).toHaveLength(1);
+      expect(raviSees.body.connections[0]).toMatchObject({ status: 'pending', relationship: 'incoming' });
+      const accepted = await request(`/v1/connections/${again.body.connection.id}/respond`, {
+        method: 'POST', token: ravi, body: JSON.stringify({ accept: true }),
+      });
+      expect(accepted.body.connection.status).toBe('accepted');
     });
 
     it('accepts an invitation to someone with no account yet', async () => {
@@ -225,11 +286,37 @@ suite('connection routes', () => {
       expect(accepted.body.connection.recipientDisplayName).toBe('nobody');
     });
 
-    it('reuses one thread when both people invite each other and both accept', async () => {
+    it('settles both invitations with one answer when each had invited the other', async () => {
+      const first = (await invite(asha, RAVI)).body.connection.id;
+      const second = (await invite(ravi, ASHA)).body.connection.id;
+      await respond(ravi, first, true);
+
+      const { body } = await request('/v1/connections', { token: asha });
+      const status = Object.fromEntries(body.connections.map((row: { id: string; status: string }) => [row.id, row.status]));
+      expect(status).toEqual({ [first]: 'accepted', [second]: 'revoked' });
+      expect((await respond(asha, second, true)).status).toBe(409);
+    });
+
+    it('leaves the other invitation open when one is declined', async () => {
+      const first = (await invite(asha, RAVI)).body.connection.id;
+      const second = (await invite(ravi, ASHA)).body.connection.id;
+      await respond(ravi, first, false);
+      expect((await respond(asha, second, true)).status).toBe(200);
+    });
+
+    it('refuses a second connection in the other direction', async () => {
+      const first = (await invite(asha, RAVI)).body.connection.id;
+      await respond(ravi, first, true);
+      expect((await invite(ravi, 'ASHA@example.com')).status).toBe(409);
+      expect((await invite(nosy, ASHA)).status).toBe(201);
+    });
+
+    it('reuses one thread when they reconnect from the other side', async () => {
       const first = await invite(asha, RAVI);
       await respond(ravi, first.body.connection.id, true);
+      await request(`/v1/connections/${first.body.connection.id}`, { method: 'DELETE', token: asha });
       const second = await invite(ravi, ASHA);
-      await respond(asha, second.body.connection.id, true);
+      expect((await respond(asha, second.body.connection.id, true)).status).toBe(200);
 
       // Canonical ordering plus the unique index means one conversation, not two.
       expect(await getDatabase().select().from(schema.chatThreads)).toHaveLength(1);
@@ -237,12 +324,57 @@ suite('connection routes', () => {
   });
 
   describe('revoking', () => {
+    /** Two rows for one pair can no longer be made, but may be there from before. */
+    const putBack = async (id: string, status: 'pending') => {
+      const [row] = await getDatabase().update(schema.connections).set({ status }).where(eq(schema.connections.id, id)).returning();
+      expect(row?.status).toBe(status);
+    };
+
     it('lets either party revoke', async () => {
       const first = await invite(asha, RAVI);
       expect((await request(`/v1/connections/${first.body.connection.id}`, { method: 'DELETE', token: ravi })).status).toBe(204);
 
       const second = await invite(ravi, ASHA);
       expect((await request(`/v1/connections/${second.body.connection.id}`, { method: 'DELETE', token: asha })).status).toBe(204);
+    });
+
+    it('ends everything between two people who had invited each other', async () => {
+      const respond = (token: string, id: string) =>
+        request(`/v1/connections/${id}/respond`, { method: 'POST', token, body: JSON.stringify({ accept: true }) });
+      const first = (await invite(asha, RAVI)).body.connection.id;
+      const second = (await invite(ravi, ASHA)).body.connection.id;
+      expect((await respond(ravi, first)).status).toBe(200);
+      await putBack(second, 'pending');
+      expect((await respond(asha, second)).status).toBe(200);
+
+      expect((await request(`/v1/connections/${first}`, { method: 'DELETE', token: ravi })).status).toBe(204);
+      const { body } = await request('/v1/connections', { token: asha });
+      expect(body.connections.map((row: { status: string }) => row.status)).toEqual(['revoked', 'revoked']);
+    });
+
+    it('takes back the remover’s own open invitation, so it cannot reconnect them', async () => {
+      const first = (await invite(asha, RAVI)).body.connection.id;
+      const open = (await invite(ravi, ASHA)).body.connection.id;
+      await request(`/v1/connections/${first}/respond`, { method: 'POST', token: ravi, body: JSON.stringify({ accept: true }) });
+      await putBack(open, 'pending');
+      await request(`/v1/connections/${first}`, { method: 'DELETE', token: ravi });
+      const late = await request(`/v1/connections/${open}/respond`, { method: 'POST', token: asha, body: JSON.stringify({ accept: true }) });
+      expect(late.status).toBe(409);
+    });
+
+    it('cancels only the invitation when there is also an accepted connection, and touches nobody else', async () => {
+      const accepted = (await invite(ravi, ASHA)).body.connection.id;
+      const extra = (await invite(asha, RAVI)).body.connection.id;
+      await request(`/v1/connections/${accepted}/respond`, { method: 'POST', token: asha, body: JSON.stringify({ accept: true }) });
+      await putBack(extra, 'pending');
+      const other = (await invite(nosy, ASHA)).body.connection.id;
+      const status = async (id: string) => (await request(`/v1/connections/${id}`, { token: asha })).body.connection.status;
+
+      await request(`/v1/connections/${extra}`, { method: 'DELETE', token: asha });
+      expect(await status(accepted)).toBe('accepted');
+      await request(`/v1/connections/${accepted}`, { method: 'DELETE', token: asha });
+      expect(await status(accepted)).toBe('revoked');
+      expect(await status(other)).toBe('pending');
     });
 
     it('reports an already-revoked connection as a conflict', async () => {

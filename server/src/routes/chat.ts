@@ -1,10 +1,11 @@
-import { and, asc, eq, gt, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, or } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 
 import { getDatabase, schema, type Database } from '@/db/client';
 import { canChangeRetention, canReadThread, canSendMessage, type Session } from '@/domain/authz';
 import { retentionExpiry } from '@/domain/schedule';
+import { acceptedCircle } from '@/lib/circle';
 import { enforce, notFound, parseBody, type AppEnv } from '@/lib/http';
 import { session, uuidParam } from '@/lib/resources';
 import { publishQuietly } from '@/realtime/publish';
@@ -100,7 +101,7 @@ chatRoutes.get('/threads/:id', async (c) => {
 chatRoutes.get('/threads/:id/messages', async (c) => {
   const id = uuidParam(c);
   const database = getDatabase();
-  await requireThread(database, id, session(c));
+  const thread = await requireThread(database, id, session(c));
 
   const messages = await database
     .select(MESSAGE_COLUMNS)
@@ -114,10 +115,14 @@ chatRoutes.get('/threads/:id/messages', async (c) => {
         gt(schema.messages.expiresAt, new Date()),
       ),
     )
-    .orderBy(asc(schema.messages.createdAt))
+    // The newest 200, then turned round to read top to bottom. Taking them oldest first
+    // would hide every new message once a conversation passed the limit.
+    .orderBy(desc(schema.messages.createdAt), desc(schema.messages.id))
     .limit(200);
 
-  return c.json({ messages });
+  // The setting travels with the messages, so an open conversation notices the other person
+  // changing it without a second request each time it checks.
+  return c.json({ messages: messages.reverse(), retention: thread.retention });
 });
 
 chatRoutes.post('/threads/:id/messages', async (c) => {
@@ -130,8 +135,10 @@ chatRoutes.post('/threads/:id/messages', async (c) => {
   );
 
   const thread = await loadThread(database, id);
-  enforce(canSendMessage(current, thread ?? null));
-  if (!thread) throw notFound();
+  if (!thread) throw notFound('Conversation does not exist.');
+  const other = thread.participantA === current.userId ? thread.participantB : thread.participantA;
+  const circle = await acceptedCircle(database, current.userId);
+  enforce(canSendMessage(current, thread, circle.has(other)));
 
   // Expiry is stamped from the thread's retention at insert time rather than computed on
   // read, so later changing the retention does not retroactively delete or resurrect

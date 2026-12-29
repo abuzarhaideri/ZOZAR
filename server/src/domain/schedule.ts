@@ -238,6 +238,16 @@ export function upcomingOccurrences(schedule: WakeSchedule, count: number, now: 
   return instants;
 }
 
+/** The alarm's one snooze. Matches the native ring screen's "Snooze 5 minutes". */
+export const SNOOZE_MINUTES = 5;
+
+/** The last moment at which answering still counts as in time. A snooze moves the ring, so
+ * it moves this too. The escalation sweep computes the same thing in SQL. */
+export function answerDeadline(occurrence: { scheduledFor: Date; triggeredAt: Date | null; graceMinutes: number }): Date {
+  const snoozedUntil = occurrence.triggeredAt ? occurrence.triggeredAt.getTime() + SNOOZE_MINUTES * MINUTE_MS : 0;
+  return new Date(Math.max(occurrence.scheduledFor.getTime(), snoozedUntil) + occurrence.graceMinutes * MINUTE_MS);
+}
+
 /** An occurrence is missed once its grace period has fully elapsed without confirmation.
  * The worker uses this to decide when to escalate to the trusted person. */
 export function isMissed(

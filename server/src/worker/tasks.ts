@@ -1,15 +1,15 @@
-import { and, asc, eq, inArray, isNotNull, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, lt, lte, or, sql, type AnyColumn, type SQL } from 'drizzle-orm';
 
 import { getDatabase, schema, type Database } from '@/db/client';
 import { generateChallenge } from '@/domain/challenge';
-import { ScheduleError, nextOccurrence } from '@/domain/schedule';
+import { SNOOZE_MINUTES, ScheduleError, nextOccurrence } from '@/domain/schedule';
 import { getNotifier, type Notifier } from '@/lib/push';
 import { getStorage } from '@/lib/storage';
 
 /**
- * Scheduled work, run by EventBridge on a fixed interval.
+ * Scheduled work, run on a fixed interval by a Catalyst cron calling /internal/run-worker.
  *
- * Every task is idempotent and bounded. Idempotent because EventBridge guarantees
+ * Every task is idempotent and bounded. Idempotent because the trigger guarantees
  * at-least-once delivery and two overlapping runs must not double-escalate or
  * double-notify; bounded because this Lambda holds a scarce database connection and must
  * never run long enough to be killed mid-sweep.
@@ -21,8 +21,29 @@ const BATCH = 100;
 
 export type TaskReport = Record<string, number>;
 
+/** How long a phone may go without a word before its alarms stop being watched. */
+const PHONE_SILENT_DAYS = 7;
+
 /**
- * Queues the next ring for every active plan that has none.
+ * Whether some phone may still be holding this person's alarms: signed in, and heard from
+ * lately. An app in use renews its session every quarter of an hour.
+ *
+ * Signing out takes the alarms off the phone but leaves them saved in the account, and
+ * uninstalling tells the server nothing. Without this, someone who had left would be
+ * reported to their trusted person as asleep every morning.
+ */
+function hasPhone(userId: AnyColumn | SQL) {
+  return sql`exists (
+    select 1 from ${schema.refreshTokens}
+    where ${schema.refreshTokens.userId} = ${userId}
+      and ${schema.refreshTokens.revokedAt} is null
+      and ${schema.refreshTokens.expiresAt} > now()
+      and ${schema.refreshTokens.createdAt} > now() - make_interval(days => ${PHONE_SILENT_DAYS}::int)
+  )`;
+}
+
+/**
+ * Queues the next ring for every active plan that has none and that a phone may ring.
  *
  * Routes materialise on create and edit, but a recurring plan needs a fresh occurrence
  * after each one fires, and nothing in a request path runs at that moment. This is what
@@ -46,12 +67,18 @@ export async function materialiseOccurrences(database: Database = getDatabase())
     .where(
       and(
         eq(schema.wakePlans.isActive, true),
+        hasPhone(schema.wakePlans.userId),
         // Only plans with nothing queued. A correlated NOT EXISTS keeps this to one
         // round trip instead of a query per plan.
         sql`not exists (
           select 1 from ${schema.wakeOccurrences}
           where ${schema.wakeOccurrences.wakePlanId} = ${schema.wakePlans.id}
-            and ${schema.wakeOccurrences.status} = 'scheduled'
+            and (
+              ${schema.wakeOccurrences.status} = 'scheduled'
+              -- A one-time alarm that was snoozed has one more ring to come. Switching it
+              -- off now would show it as paused while the phone is about to ring.
+              or (${schema.wakePlans.scheduleType} = 'once' and ${schema.wakeOccurrences.status} = 'ringing')
+            )
         )`,
       ),
     )
@@ -139,7 +166,12 @@ export async function escalateMissedWakes(database: Database = getDatabase()): P
         inArray(schema.wakeOccurrences.status, ['scheduled', 'ringing']),
         // grace_minutes is per occurrence, so the deadline is computed in SQL rather than
         // filtered in memory over every pending row.
-        sql`${schema.wakeOccurrences.scheduledFor} + make_interval(mins => ${schema.wakeOccurrences.graceMinutes}) < now()`,
+        // A snooze moves the ring, so it moves the deadline too: with a five-minute grace,
+        // someone who snoozed would otherwise be reported before the alarm rang again.
+        sql`greatest(
+          ${schema.wakeOccurrences.scheduledFor},
+          ${schema.wakeOccurrences.triggeredAt} + make_interval(mins => ${SNOOZE_MINUTES}::int)
+        ) + make_interval(mins => ${schema.wakeOccurrences.graceMinutes}) < now()`,
       ),
     )
     .orderBy(asc(schema.wakeOccurrences.scheduledFor))
@@ -165,14 +197,15 @@ export async function escalateMissedWakes(database: Database = getDatabase()): P
           status: schema.connections.status,
         })
         .from(schema.connections)
-        .where(eq(schema.connections.id, plan.connectionId))
+        .where(and(eq(schema.connections.id, plan.connectionId), hasPhone(sql`${occurrence.userId}::uuid`)))
         .limit(1);
 
       // Only a still-accepted connection counts. A revoked trusted person must not be
       // messaged, and a pending one never agreed to this.
+      // Nor may a connection the sleeper has no part in, which would alert a stranger.
       if (connection?.status === 'accepted') {
-        trustedUserId =
-          connection.requesterId === occurrence.userId ? connection.recipientId : connection.requesterId;
+        if (connection.requesterId === occurrence.userId) trustedUserId = connection.recipientId;
+        else if (connection.recipientId === occurrence.userId) trustedUserId = connection.requesterId;
       }
     }
 
@@ -253,7 +286,9 @@ export async function deliverNotifications(
     .where(
       and(
         inArray(schema.notificationJobs.status, ['pending', 'retry']),
-        lte(schema.notificationJobs.nextAttemptAt, new Date()),
+        // The database's clock on both sides. It stamps new jobs to the microsecond, so a
+        // JavaScript date, truncated to the millisecond, could place one in the future.
+        lte(schema.notificationJobs.nextAttemptAt, sql`now()`),
       ),
     )
     .orderBy(asc(schema.notificationJobs.nextAttemptAt))
@@ -427,7 +462,7 @@ export async function sweepStaleRows(database: Database = getDatabase()): Promis
 }
 
 /** Runs every task, reporting each independently so one failure does not hide the others'
- * results in CloudWatch. */
+ * results in the Catalyst logs. */
 export async function runAllTasks(): Promise<Record<string, TaskReport | { error: string }>> {
   const tasks = {
     materialiseOccurrences,

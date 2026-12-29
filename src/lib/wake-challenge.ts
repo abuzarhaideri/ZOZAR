@@ -1,6 +1,5 @@
 /**
- * The wake challenge generator, shared by the in-app wake check (`/wake/[id]`) and the
- * practice modal in the alarm editor.
+ * The wake challenge generator for the practice modal in the alarm editor.
  *
  * The questions deliberately mirror the native generator in
  * modules/zo-zar-exact-alarm/android/src/main/java/expo/modules/zozarexactalarm/ZoZarAlarmActivity.kt:
@@ -8,10 +7,8 @@
  * exact comparison. Change one and the other must change with it, or practice stops
  * feeling like the real alarm.
  *
- * Known divergence, kept as it was: the seed. Native uses `abs(alarmId.hashCode())`
- * (Java String hash of the alarm id); this module sums the character codes of whatever
- * seed string it is given (the occurrence id on the wake check, a fresh timestamp in
- * practice). The question shapes match, the specific numbers for a given alarm do not.
+ * The numbers differ on purpose. The real alarm picks new ones at every ring, so an answer
+ * cannot be learned; practice derives them from the seed string it is given.
  */
 
 export type ChallengeDifficulty = 'Easy' | 'Medium' | 'Hard';

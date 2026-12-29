@@ -1,11 +1,12 @@
-import { and, asc, count, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gt, inArray, lt, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import { z } from 'zod';
 
 import { getDatabase, schema, type Database } from '@/db/client';
+import { canProtectWith, type Session } from '@/domain/authz';
 import { generateChallenge } from '@/domain/challenge';
 import { ScheduleError, nextOccurrence } from '@/domain/schedule';
-import { badRequest, conflict, parseBody, timezoneSchema, type AppEnv } from '@/lib/http';
+import { badRequest, conflict, enforce, parseBody, timezoneSchema, type AppEnv } from '@/lib/http';
 import { requireOwned, requireSomeFields, session, uuidParam } from '@/lib/resources';
 
 export const wakePlanRoutes = new Hono<AppEnv>();
@@ -14,8 +15,8 @@ export const wakeOccurrenceRoutes = new Hono<AppEnv>();
 /**
  * Three active plans per account.
  *
- * This limit existed only in the client before, where it was advice rather than a rule:
- * anything holding an Appwrite session could have written a fourth. It belongs here.
+ * The app has the same limit, but there it is only advice: anything holding a session
+ * could write a fourth. The rule belongs here.
  */
 const MAX_WAKE_PLANS = 3;
 
@@ -151,6 +152,35 @@ async function materialiseNextOccurrence(database: Database, plan: PlanRow): Pro
     });
 }
 
+/** True for a one-time plan whose moment has passed: it can be kept, but never rung. */
+function isSpent(plan: Pick<PlanRow, 'scheduleType' | 'scheduledDate' | 'localTime' | 'timezone' | 'weekdays'>): boolean {
+  return plan.scheduleType === 'once' && nextOccurrence(plan, new Date()) === null;
+}
+
+/** Switching on an alarm that can never ring would leave the app showing it as set. */
+function assertCanRing(plan: Parameters<typeof isSpent>[0]): void {
+  if (isSpent(plan)) throw badRequest('That date has passed. Choose a new date for this alarm.');
+}
+
+/**
+ * Moves a plan on after one of its rings was confirmed.
+ *
+ * A recurring plan gets its next occurrence now rather than waiting for the worker, so the
+ * app can always name the next ring. A one-time plan is finished, so it is switched off:
+ * left on, it would look like tomorrow's alarm and hold one of the three slots.
+ */
+async function advanceAfterConfirm(database: Database, plan: PlanRow): Promise<void> {
+  if (!plan.isActive) return;
+  if (isSpent(plan)) {
+    await database
+      .update(schema.wakePlans)
+      .set({ isActive: false, updatedAt: new Date() })
+      .where(eq(schema.wakePlans.id, plan.id));
+    return;
+  }
+  await materialiseNextOccurrence(database, plan);
+}
+
 /** Rejects a schedule the recurrence logic cannot act on, before anything is written. A
  * weekly plan with no weekdays would otherwise store cleanly and then never ring. */
 function assertSchedulable(input: {
@@ -164,6 +194,22 @@ function assertSchedulable(input: {
   if (input.scheduleType === 'weekly' && (input.weekdays ?? []).length === 0) {
     throw badRequest('A weekly wake plan needs at least one weekday.');
   }
+}
+
+/** Refuses to protect an alarm with a connection that cannot protect it. */
+async function assertCanProtect(database: Database, current: Session, connectionId: string | null | undefined) {
+  if (!connectionId) return;
+  const [connection] = await database
+    .select({
+      requesterId: schema.connections.requesterId,
+      recipientId: schema.connections.recipientId,
+      recipientEmail: schema.connections.recipientEmail,
+      status: schema.connections.status,
+    })
+    .from(schema.connections)
+    .where(eq(schema.connections.id, connectionId))
+    .limit(1);
+  enforce(canProtectWith(current, connection));
 }
 
 async function loadPlan(database: Database, id: string) {
@@ -215,6 +261,8 @@ wakePlanRoutes.post('/', async (c) => {
   if ((existing?.total ?? 0) >= MAX_WAKE_PLANS) {
     throw conflict(`You can save up to ${MAX_WAKE_PLANS} wake plans.`);
   }
+
+  await assertCanProtect(database, current, body.connectionId);
 
   const [created] = await database
     .insert(schema.wakePlans)
@@ -268,6 +316,16 @@ wakePlanRoutes.patch('/:id', async (c) => {
     weekdays: body.weekdays ?? existing.weekdays,
   };
   assertSchedulable(merged);
+  if (body.isActive ?? existing.isActive) {
+    assertCanRing({
+      ...merged,
+      scheduledDate: merged.scheduledDate ?? null,
+      localTime: body.localTime ?? existing.localTime,
+      timezone: body.timezone ?? existing.timezone,
+    });
+  }
+
+  await assertCanProtect(database, current, body.connectionId);
 
   const [updated] = await database
     .update(schema.wakePlans)
@@ -304,7 +362,8 @@ wakePlanRoutes.post('/:id/active', async (c) => {
   const database = getDatabase();
   const body = await parseBody(c, z.object({ active: z.boolean() }));
 
-  await requireOwned(current, () => loadPlan(database, id));
+  const existing = await requireOwned(current, () => loadPlan(database, id));
+  if (body.active) assertCanRing(existing);
 
   const [updated] = await database
     .update(schema.wakePlans)
@@ -335,6 +394,143 @@ wakePlanRoutes.delete('/:id', async (c) => {
     .where(and(eq(schema.wakePlans.id, id), eq(schema.wakePlans.userId, current.userId)));
 
   return c.body(null, 204);
+});
+
+/** How far a ring may sit from an occurrence and still be the same morning. Under half a
+ * day, so a daily alarm can never be matched to the day before or after. */
+const RING_MATCH_MS = 11 * 3_600_000;
+/** A queued event can wait out a long trip offline, but not indefinitely. */
+const RING_MAX_AGE_MS = 30 * 86_400_000;
+/** Tolerance for a phone clock running slightly ahead of the server. */
+const CLOCK_SKEW_MS = 10 * 60_000;
+
+const ringSchema = z.object({
+  /** When this ring was due, before any snooze. */
+  scheduledFor: z.iso.datetime({ offset: true }),
+  /** When the person acted, on the phone's clock. */
+  at: z.iso.datetime({ offset: true }),
+});
+
+/**
+ * Finds the occurrence a ring on the phone belongs to, creating it if there is none.
+ *
+ * The phone arms every repeat of an alarm by itself, often without the app being opened,
+ * so it cannot know the id of today's occurrence. Sending the id it was first given
+ * confirmed the first day every day, and every later morning was recorded as missed. The
+ * plan and the time it rang identify the occurrence without the phone knowing any id.
+ */
+async function occurrenceForRing(database: Database, plan: PlanRow, scheduledFor: Date) {
+  const occurrences = schema.wakeOccurrences;
+
+  // A cancelled row still counts here: editing an alarm cancels its queued occurrence,
+  // but this event proves the ring had already happened.
+  const [exact] = await database
+    .select(OCCURRENCE_COLUMNS)
+    .from(occurrences)
+    .where(and(eq(occurrences.wakePlanId, plan.id), eq(occurrences.scheduledFor, scheduledFor)))
+    .limit(1);
+  if (exact) return exact;
+
+  // The phone rings at its own local time, so after a flight the instants differ. Only an
+  // unconfirmed occurrence may match: a confirmed one is already another ring's record.
+  const [nearest] = await database
+    .select(OCCURRENCE_COLUMNS)
+    .from(occurrences)
+    .where(
+      and(
+        eq(occurrences.wakePlanId, plan.id),
+        inArray(occurrences.status, ['scheduled', 'ringing', 'missed', 'escalated']),
+        gt(occurrences.scheduledFor, new Date(scheduledFor.getTime() - RING_MATCH_MS)),
+        lt(occurrences.scheduledFor, new Date(scheduledFor.getTime() + RING_MATCH_MS)),
+      ),
+    )
+    .orderBy(sql`abs(extract(epoch from ${occurrences.scheduledFor}) - ${scheduledFor.getTime() / 1000})`)
+    .limit(1);
+  if (nearest) return nearest;
+
+  await database
+    .insert(occurrences)
+    .values({
+      wakePlanId: plan.id,
+      userId: plan.userId,
+      commitmentId: plan.commitmentId,
+      scheduledFor,
+      difficulty: plan.difficulty,
+      graceMinutes: plan.graceMinutes,
+      challengePayload: generateChallenge(plan.difficulty),
+    })
+    .onConflictDoNothing({ target: [occurrences.wakePlanId, occurrences.scheduledFor] });
+
+  const [created] = await database
+    .select(OCCURRENCE_COLUMNS)
+    .from(occurrences)
+    .where(and(eq(occurrences.wakePlanId, plan.id), eq(occurrences.scheduledFor, scheduledFor)))
+    .limit(1);
+  if (!created) throw new Error('Insert returned no row.');
+  return created;
+}
+
+/** Validates a reported ring. The device clock is trusted only within bounds: a time in the
+ * future or before the ring is pulled back to the nearest one that is possible. */
+async function readRing(c: Parameters<typeof uuidParam>[0]) {
+  const body = await parseBody(c, ringSchema);
+  const now = Date.now();
+  const scheduledFor = new Date(body.scheduledFor);
+  if (scheduledFor.getTime() > now + CLOCK_SKEW_MS) throw badRequest('That alarm has not rung yet.');
+  if (scheduledFor.getTime() < now - RING_MAX_AGE_MS) throw badRequest('That alarm rang too long ago to record.');
+  const at = new Date(Math.min(now, Math.max(scheduledFor.getTime(), Date.parse(body.at))));
+  return { scheduledFor, at };
+}
+
+/** Confirms the ring that went off at a given time. Idempotent, because the phone keeps
+ * the event queued until it hears back. */
+wakePlanRoutes.post('/:id/confirm-ring', async (c) => {
+  const id = uuidParam(c);
+  const database = getDatabase();
+  const plan = await requireOwned(session(c), () => loadPlan(database, id));
+  const ring = await readRing(c);
+  const occurrence = await occurrenceForRing(database, plan, ring.scheduledFor);
+
+  const [updated] = await database
+    .update(schema.wakeOccurrences)
+    .set({
+      status: 'confirmed',
+      // The time they actually got up, not the time a delayed event reached the server.
+      confirmedAt: occurrence.confirmedAt ?? ring.at,
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.wakeOccurrences.id, occurrence.id))
+    .returning(OCCURRENCE_COLUMNS);
+
+  await advanceAfterConfirm(database, plan);
+  return c.json({ occurrence: updated });
+});
+
+/** Records a snooze of the ring that went off at a given time. */
+wakePlanRoutes.post('/:id/snooze-ring', async (c) => {
+  const id = uuidParam(c);
+  const database = getDatabase();
+  const plan = await requireOwned(session(c), () => loadPlan(database, id));
+  const ring = await readRing(c);
+  const occurrence = await occurrenceForRing(database, plan, ring.scheduledFor);
+
+  // A late or repeated event must not reopen a wake that is already settled.
+  const settled = !['scheduled', 'ringing'].includes(occurrence.status);
+  const [updated] = await database
+    .update(schema.wakeOccurrences)
+    .set({
+      // The alarm allows one snooze, so a retried event is the same snooze again.
+      snoozeCount: Math.max(occurrence.snoozeCount, 1),
+      ...(!settled && { status: 'ringing' as const }),
+      // Kept even for a wake already reported as missed. It moves the time by which they had
+      // to answer, so without it someone who was up in time offline would be shown as late.
+      ...((!settled || occurrence.triggeredAt === null) && { triggeredAt: ring.at }),
+      updatedAt: new Date(),
+    })
+    .where(eq(schema.wakeOccurrences.id, occurrence.id))
+    .returning(OCCURRENCE_COLUMNS);
+
+  return c.json({ occurrence: updated });
 });
 
 async function cancelScheduled(database: Database, wakePlanId: string): Promise<void> {
@@ -404,7 +600,7 @@ wakeOccurrenceRoutes.post('/:id/confirm', async (c) => {
 
   const existing = await requireOwned(current, async () => {
     const [found] = await database
-      .select({ userId: schema.wakeOccurrences.userId, status: schema.wakeOccurrences.status, confirmedAt: schema.wakeOccurrences.confirmedAt })
+      .select({ userId: schema.wakeOccurrences.userId, wakePlanId: schema.wakeOccurrences.wakePlanId, status: schema.wakeOccurrences.status, confirmedAt: schema.wakeOccurrences.confirmedAt })
       .from(schema.wakeOccurrences)
       .where(eq(schema.wakeOccurrences.id, id))
       .limit(1);
@@ -424,6 +620,9 @@ wakeOccurrenceRoutes.post('/:id/confirm', async (c) => {
     })
     .where(and(eq(schema.wakeOccurrences.id, id), eq(schema.wakeOccurrences.userId, current.userId)))
     .returning(OCCURRENCE_COLUMNS);
+
+  const plan = await loadPlan(database, existing.wakePlanId);
+  if (plan) await advanceAfterConfirm(database, plan);
 
   return c.json({ occurrence: updated });
 });

@@ -1,121 +1,138 @@
 # ZO-ZAR architecture
 
-Decision record for the migration off Appwrite onto AWS serverless + Aiven PostgreSQL.
-Written 2026-10-19. Supersedes the Appwrite notes in `appwrite/README.md`.
+How the app and server fit together, and why. Current as of version 1.1.0, December 2026.
 
-## Shape
+## Overview
 
-| Layer | Choice |
+| Part | Choice |
 | --- | --- |
-| Client | Expo SDK 57 Android app (the only frontend; no web app, no Vercel) |
-| Precise alarms | `modules/zo-zar-exact-alarm`, project-local native Android module — unchanged |
-| API | Single Node 22 Lambda running a Hono router behind an API Gateway HTTP API |
-| Realtime | API Gateway WebSocket API, connection registry in Postgres |
-| Scheduled work | EventBridge Scheduler to a worker Lambda |
-| Database | Aiven for PostgreSQL (free plan), Drizzle ORM, SQL migrations |
-| Object storage | S3, private, presigned PUT/GET |
-| Auth | Self-built: scrypt password hashing, JWT access tokens, rotating refresh tokens |
-| Push | FCM via `firebase-admin` in the worker Lambda |
-| IaC | AWS CDK (TypeScript) |
-| Region | `ap-south-1` (Mumbai) |
-| CI/CD | GitHub Actions: tests gate deploy |
+| App | Expo SDK 57 for Android, in `src/` |
+| Alarms | `modules/zo-zar-exact-alarm`, a native Kotlin module in this repository |
+| API | One Node 22 process running Hono, on Zoho Catalyst AppSail (service `zozar-api`) |
+| Database | Aiven for PostgreSQL, free plan, through Drizzle with committed SQL migrations |
+| Sign-in | Built here: scrypt, short-lived JWTs, rotating refresh tokens |
+| Scheduled work | `POST /internal/run-worker`, called by a scheduler outside the repository |
+| App builds | EAS Build, `preview` profile, installable APK |
 
-Firebase remains FCM-only. No Appwrite, no Supabase, no Firebase Auth/Firestore/Storage.
+There is no push provider, no file storage and no WebSocket. The sections below say what
+that means for people using the app.
 
-## The binding constraint: 20 database connections
+## The phone owns the alarm
 
-Aiven's free PostgreSQL plan caps `max_connections` at 20 and does **not** include
-PgBouncer. Lambda holds one connection per warm container, so an unbounded serverless
-API would exhaust the database under trivial concurrency. RDS Proxy cannot help — it
-only fronts RDS and Aurora.
+The server never makes a phone ring. The app hands each alarm to the native module, which
+uses `AlarmManager.setAlarmClock()`. From then on the alarm needs neither the network nor
+the app's JavaScript.
 
-The fix is an explicit, enforced connection budget: every Lambda uses a `pg` pool of
-`max: 1`, and each function carries a reserved concurrency ceiling. The ceilings are the
-real guarantee; the pool size just stops a single container from multiplying.
+- A foreground service plays the sound, and an activity shows over the lock screen.
+- Alarms are set again after a restart, and can ring before the phone is first unlocked.
+- Ring, snooze and "awake" events are stored on the phone, then sent to the server. If the
+  phone is offline they wait, and the server accepts them for up to 30 days.
 
-| Consumer | Reserved concurrency | Pool max | Connections |
-| --- | --- | --- | --- |
-| API Lambda | 8 | 1 | 8 |
-| WebSocket Lambda | 4 | 1 | 4 |
-| Worker Lambda (schedule, push, sweeps) | 1 | 2 | 2 |
-| Headroom: migrations, `psql`, admin | — | — | 3 |
-| Aiven service management | — | — | ~3 |
-| **Total** | | | **20** |
+The server keeps the plans, the record of each morning, the circle and the messages. It
+needs them so that other phones can see them.
 
-Consequences accepted:
+Without `EXPO_PUBLIC_API_URL` the app uses an on-device store instead of the API. Alarms
+still work, but nobody else can be reached.
 
-- Requests beyond the API ceiling are throttled (HTTP 429), not queued. Fine at
-  portfolio traffic; the ceiling is one CDK constant to raise.
-- Lambdas run **outside a VPC** and reach Aiven over its public TLS endpoint. A VPC
-  would require a NAT gateway at roughly $32/month, which would dwarf every other cost
-  here. Security therefore rests on TLS plus credentials, not network isolation.
-- Aiven's free plan has no static IPs, so the database cannot be IP-allowlisted.
-- Aiven's free plan picks a **continent**, not a region: the console offers Asia Pacific,
-  Australia, Europe and North America, and notes that a specific provider and region
-  require the Professional tier. Latency is therefore tunable only to continental
-  accuracy. Pick the continent the compute runs in — the Learner Lab deployment is in
-  `us-east-1`, so the database belongs in North America, while a Mumbai deployment would
-  want Asia Pacific. Getting this wrong costs roughly 200ms on every query.
-- The upgrade path, if traffic ever justifies it, is Aiven's paid tier for PgBouncer.
+## The server
 
-## Cost
+The API is one long-lived process. AppSail runs at most five instances, ends a request
+after 30 seconds, and stops idle instances. An instance has ten seconds to start
+listening, so nothing slow runs at startup.
 
-Lambda's 1M requests and 400,000 GB-seconds per month are permanently free. API Gateway
-HTTP API (1M calls) and WebSocket (1M messages, 750,000 connection-minutes) are free only
-for the first 12 months of the AWS account, then roughly $1 per million. Aiven's free plan
-is 5 GB and does not expire. EventBridge Scheduler and SSM Parameter Store SecureStrings
-are free at this volume.
+Catalyst does not install or build anything. `scripts/build-catalyst.sh` produces a bundle
+that is ready to run, and CI starts that bundle on every pull request.
 
-Expected steady state: $0/month for the first year, then cents per month. Secrets live in
-SSM Parameter Store rather than Secrets Manager specifically to avoid $0.40 per secret
-per month.
+### The 20-connection budget
 
-## Authentication
+Aiven's free plan allows 20 connections and has no PgBouncer. Each instance serves many
+requests at once, so it gets a small pool rather than a single connection.
 
-Appwrite owned sessions; now the API does.
+| Use | Connections |
+| --- | --- |
+| API: 5 instances with a pool of 3 | 15 |
+| Migrations, `psql` and Aiven's own management | 5 |
+| **Total** | **20** |
 
-- Passwords hashed with `scrypt` from `node:crypto`. Chosen over argon2 and bcrypt
-  because both are native modules that complicate Lambda bundling, while `node:crypto`
-  ships with the runtime. Parameters N=2^15, r=8, p=1, 32-byte random salt per password,
-  verified with `timingSafeEqual`.
-- Access token: JWT, HS256 via `jose`, 15-minute expiry, held in memory on the client.
-- Refresh token: opaque 32-byte random value, only its SHA-256 hash stored. Rotated on
-  every use. Tokens carry a `family_id`; presenting an already-rotated token revokes the
-  whole family, which detects theft and replay.
-- Client stores only the refresh token, in `expo-secure-store`.
+`DB_POOL_MAX` changes the pool size. Re-check this table before raising it.
 
-### Migrated accounts cannot keep their passwords
+The free plan has no fixed IP addresses, so the database can't be limited to known
+callers. Its protection is TLS, checked against Aiven's own CA certificate, plus the
+password. The server refuses to start using the database in production without that
+certificate.
 
-Appwrite does not expose password hashes, so they cannot be exported. Migrated users
-therefore get `password_hash = NULL` and `password_reset_required = true`. Sign-in for
-such an account returns a distinct response that sends the client into a set-password
-flow instead of failing as bad credentials. Their data carries over fully; only the
-password has to be re-established once.
+Aiven switches an idle free database off. While it is off its address doesn't resolve, so
+every sign-in fails even though `/health` still answers. `/health` leaves the database out
+on purpose: it shows whether the server itself is up.
 
-## Authorization
+### Scheduled work
 
-Appwrite enforced per-row permissions server-side. That logic now lives in
-`server/src/domain/authz.ts` as pure functions over `(session, row, action)`, unit tested
-as the security boundary of the system. Every route resolves a rule there before touching
-data; no route builds its own ownership check.
+`POST /internal/run-worker` does everything that no request triggers:
 
-- `commitments`, `wake_plans`, `wake_occurrences`, `device_tokens`: owner only.
-- `connections`: readable by requester or recipient; only the recipient may accept or
-  decline; either side may revoke.
-- `chat_threads`, `messages`: participants only; a sender must be a thread participant.
-- `profiles`: full access to your own; for anyone else, display name and photo only, and
-  only when an accepted connection exists between you.
+- queues the next ring of each repeating alarm
+- marks an alarm missed when its grace period ends with no answer, and records it for the
+  trusted person if the alarm has one
+- clears out what has expired
 
-## Layout
+It only follows accounts with a phone that is signed in and has been heard from in the last
+seven days. Otherwise someone who uninstalled the app would be reported as asleep every
+morning.
 
-```
-src/            Expo app (unchanged until the UI phase)
-server/         API, WebSocket, and worker Lambdas; own package.json
-infra/          AWS CDK app; own package.json
-scripts/        includes the one-time Appwrite to Aiven migration
-.github/        CI and deploy workflows
-```
+The route needs a shared secret in `X-Worker-Secret` and does not exist until
+`WORKER_TRIGGER_SECRET` is set. It answers 500 if any task failed, so the scheduler can
+see it. Running it twice is safe.
 
-`server/` and `infra/` are deliberately **not** npm workspaces. Expo's Metro bundler
-watches the project root, and hoisted workspace dependencies would land in its module
-graph. They stay independent projects, and `metro.config.js` blocks both directories.
+Catalyst schedules can't be declared in the repository. Until one is created, **no alarm
+is ever marked missed**. See [DEPLOYMENT.md](DEPLOYMENT.md).
+
+### Updates between phones
+
+Screens ask for changes while they are open: every 5 seconds in a chat, and every 30
+seconds on People and for missed alarms. Nothing reaches a phone while the app is closed.
+
+The code that decides when to notify someone is complete and tested, but its notifier
+only records what it would have sent. Adding a push provider means writing one
+`Notifier` in `server/src/lib/push.ts`.
+
+### Files
+
+Voice messages and photos need file storage, which was not rebuilt after the move to
+Catalyst. The upload routes answer 503 and the app hides those features. Adding storage
+means writing one `MediaStorage` in `server/src/lib/storage.ts`.
+
+## Sign-in
+
+- Passwords are hashed with scrypt from `node:crypto` (N=2^14, r=8, p=1, 32-byte salt). It
+  needs no native package. The settings are stored in each hash, so they can be raised
+  later.
+- Access tokens are JWTs that last 15 minutes and stay in memory.
+- Refresh tokens are random. The server stores only a SHA-256 hash and replaces the token
+  on every use. The phone keeps its copy in secure storage. A session ends after 60 days
+  without use.
+- Using an old refresh token signs out every token that descends from the same sign-in.
+  The exception is a lost reply: within 60 seconds, or while no newer token has been used,
+  the old one is exchanged once more.
+
+There is no password reset, because the server can't send email.
+
+## Permissions
+
+Every rule about who may see or change what is a pure function in
+`server/src/domain/authz.ts`, with its own tests. Routes ask it for a decision and never
+write their own check.
+
+- Commitments, alarms and mornings belong to their owner. A trusted person sees only that
+  an alarm linked to them was missed.
+- Either side of an invitation can see it, only the person invited can accept it, and
+  either side can end it.
+- Only the people in a chat can read it or write to it.
+- Someone else's profile shows a name and photo at most, and only once connected.
+
+People with no part in something get a 404, so they can't learn that it exists.
+
+## Earlier versions
+
+The backend began on Appwrite and was then rewritten for AWS Lambda. The AWS version was
+never put into service. In late 2026 the same Hono app moved to Catalyst, and Firebase was
+removed with the last of the AWS code. Some comments in `server/` still explain a choice
+by comparing it with Lambda.

@@ -1,7 +1,6 @@
 import { useMemo, useState, type ComponentType, type PropsWithChildren, type ReactNode } from 'react';
 import {
   ActivityIndicator,
-  Image,
   Modal,
   Pressable,
   ScrollView,
@@ -13,7 +12,6 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import * as ImagePicker from 'expo-image-picker';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { router } from 'expo-router';
 import {
@@ -27,10 +25,8 @@ import {
   MoreHorizontal,
   Pencil,
   Play,
-  Square,
   Trash2,
   X,
-  Mic,
   Plus,
   Send,
   ShieldCheck,
@@ -278,6 +274,7 @@ export function SecondaryButton({
 export function HearthRow({
   title,
   detail,
+  whole = false,
   leading,
   trailing,
   onPress,
@@ -293,6 +290,8 @@ export function HearthRow({
 }: {
   title: string;
   detail?: string;
+  /** Never cuts the text short, for a row whose every word matters at any text size. */
+  whole?: boolean;
   leading?: ReactNode;
   trailing?: ReactNode;
   onPress?: () => void;
@@ -320,11 +319,11 @@ export function HearthRow({
     <View style={[styles.hearthRow, last && styles.hearthRowLast]}>
       {leading ? <View style={styles.hearthLeading}>{leading}</View> : null}
       <View style={styles.hearthCopy}>
-        <Text style={[styles.hearthTitle, dimmed && styles.hearthDimmed]} numberOfLines={2}>
+        <Text style={[styles.hearthTitle, dimmed && styles.hearthDimmed]} numberOfLines={whole ? undefined : 2}>
           {title}
         </Text>
         {detail ? (
-          <Text style={styles.hearthDetail} numberOfLines={2}>
+          <Text style={styles.hearthDetail} numberOfLines={whole ? undefined : 2}>
             {detail}
           </Text>
         ) : null}
@@ -494,9 +493,8 @@ export function BrandBar({ showProfile = true }: { showProfile?: boolean }) {
     void setPreference('system');
     announce("Following your device's appearance");
   };
-  const { signOut, updateProfilePhoto, userName, profilePhotoUri } = useZOZARStore();
+  const { signOut, userName } = useZOZARStore();
   const [accountOpen, setAccountOpen] = useState(false);
-  const [photoBusy, setPhotoBusy] = useState(false);
   const profileName = userName || 'Your profile';
   const avatarCharacter = deterministicAvatar(profileName);
 
@@ -541,11 +539,7 @@ export function BrandBar({ showProfile = true }: { showProfile?: boolean }) {
             style={styles.profileRow}
           >
             <View style={[styles.avatar, { backgroundColor: theme.warmSurface }]}>
-              {profilePhotoUri ? (
-                <Image source={{ uri: profilePhotoUri }} style={styles.avatarImage} />
-              ) : (
-                <Text style={styles.avatarCharacter}>{avatarCharacter}</Text>
-              )}
+              <Text style={styles.avatarCharacter}>{avatarCharacter}</Text>
             </View>
             <Text numberOfLines={1} style={styles.profileName}>
               {profileName}
@@ -565,40 +559,26 @@ export function BrandBar({ showProfile = true }: { showProfile?: boolean }) {
         <SafeAreaView pointerEvents="box-none" style={styles.accountOverlay}>
           <View accessibilityViewIsModal style={styles.accountSheet}>
             <View style={styles.sheetHandle} />
-            <Touchable
-              accessibilityRole="button"
-              accessibilityLabel="Choose profile photo"
-              disabled={photoBusy}
-              rippleColor={theme.surfaceStrong}
-              onPress={async () => {
-                const result = await ImagePicker.launchImageLibraryAsync({
-                  mediaTypes: ['images'],
-                  allowsEditing: true,
-                  aspect: [1, 1],
-                  quality: 0.82,
-                });
-                if (!result.canceled && result.assets[0]?.uri) {
-                  setPhotoBusy(true);
-                  try {
-                    await updateProfilePhoto(result.assets[0].uri);
-                  } finally {
-                    setPhotoBusy(false);
-                  }
-                }
-              }}
-              style={styles.appearanceOption}
-            >
-              <Text style={styles.optionLabel}>
-                {photoBusy ? 'Uploading photo' : profilePhotoUri ? 'Change profile photo' : 'Add profile photo'}
-              </Text>
-              <Icon as={Plus} size={IconSize.md} color={theme.accent} />
-            </Touchable>
-
             <Text style={[styles.accountTitle, styles.accountName]}>{profileName}</Text>
 
             <View style={styles.streakSlot}>
               <StreakCard />
             </View>
+
+            <Touchable
+              accessibilityRole="button"
+              accessibilityLabel="Alarm permissions"
+              accessibilityHint="Shows what Android allows ZO-ZAR to do"
+              rippleColor={theme.surfaceStrong}
+              onPress={() => {
+                setAccountOpen(false);
+                router.push('/permissions' as never);
+              }}
+              style={styles.appearanceOption}
+            >
+              <Text style={styles.optionLabel}>Alarm permissions</Text>
+              <Icon as={ChevronRight} size={IconSize.md} color={theme.textSecondary} />
+            </Touchable>
 
             <Touchable
               accessibilityRole="button"
@@ -638,7 +618,6 @@ export const Icons = {
   lock: Lock,
   more: MoreHorizontal,
   play: Play,
-  stop: Square,
   trash: Trash2,
   listChecks: ListChecks,
   sun: Sunrise,
@@ -648,7 +627,6 @@ export const Icons = {
   check: Check,
   chevronDown: ChevronDown,
   chevronRight: ChevronRight,
-  mic: Mic,
   plus: Plus,
   send: Send,
   shield: ShieldCheck,
@@ -690,8 +668,7 @@ function makeUIStyles(theme: Theme) {
       paddingLeft: Spacing.sm,
     },
     avatar: { width: 32, height: 32, borderRadius: 16, justifyContent: 'center', alignItems: 'center', overflow: 'hidden' },
-    avatarImage: { width: '100%', height: '100%' },
-    avatarCharacter: { fontSize: 16, lineHeight: 20 },
+    avatarCharacter: { fontSize: 16, lineHeight: 20, color: theme.accent },
     profileName: { ...Type.caption, flexShrink: 1, color: theme.textSecondary },
     chevron: { color: theme.subtle, fontSize: 16 },
 
@@ -1064,17 +1041,6 @@ function makeUIStyles(theme: Theme) {
     messageBubble: { maxWidth: '82%', borderRadius: Radius.card, paddingHorizontal: Spacing.lg, paddingVertical: Spacing.md },
     messageText: { ...Type.body },
     messageTime: { ...Type.caption, fontSize: 11, marginTop: Spacing.xs },
-    voiceBubble: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
-    voiceIcon: { fontSize: 14 },
-    voiceText: { ...Type.caption },
-    voiceShell: {
-      borderTopWidth: hairline,
-      borderTopColor: theme.line,
-      paddingHorizontal: Spacing.lg,
-      paddingTop: Spacing.md,
-      paddingBottom: Spacing.xs,
-    },
-    voiceShellText: { ...Type.caption, fontSize: 11, color: theme.textSecondary },
     composerBar: {
       minHeight: 64,
       borderTopWidth: hairline,

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Modal, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 
 import {
   AlarmEditor,
@@ -15,13 +15,13 @@ import { Touchable, announce, webActiveThumb } from '@/components/motion';
 import { IconSize, MinTarget, Radius, Spacing, Type, type Theme } from '@/constants/theme';
 import { isProtected } from '@/components/zo-zar-repository';
 import { useZOZARStore, type WakePlan } from '@/components/zo-zar-store';
+import { usePermissionErrorCleared } from '@/hooks/use-permission-error-cleared';
+import { isPermissionProblem } from '@/lib/alarm-schedule';
 import { clockParts } from '@/lib/time';
-import { getWakePermissionStatus } from '@/services/permission-onboarding';
 import { scheduleWakeSoundTest } from '@/services/notification-service';
 import type { WakeSoundKey } from '@/types/domain';
 
 const MAX_WAKE_PLANS = 3;
-const PERMISSION_ERROR = /permission|exact-alarm|notification|do not disturb|device/i;
 
 function dateKey(value: Date) {
   return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
@@ -58,33 +58,21 @@ export default function WakeRoute() {
     toggleWakePlan,
     deleteWakePlan,
     refreshDeviceSchedule,
-    setPermissionsReady,
     isHydrating,
+    alarmsKnown,
+    hydrationError,
   } = useZOZARStore();
   const params = useLocalSearchParams<{ edit?: string }>();
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [alarmConfig, setAlarmConfig] = useState<AlarmEditorValue>(() => createAlarmEditorValue(null, commitments, members));
   const [error, setError] = useState<string | null>(null);
+  usePermissionErrorCleared(error, () => setError(null));
   const [sheetError, setSheetError] = useState<string | null>(null);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const dirtyRef = useRef(false);
   const handledEdit = useRef<string | null>(null);
-
-  const refreshPermissions = useCallback(async () => {
-    try {
-      const next = await getWakePermissionStatus();
-      setPermissionsReady(next.readyForWake);
-    } catch {
-      setPermissionsReady(false);
-    }
-  }, [setPermissionsReady]);
-
-  useFocusEffect(useCallback(() => {
-    void refreshPermissions();
-    return undefined;
-  }, [refreshPermissions]));
 
   const planSignature = wakePlans.map((plan) => `${plan.id}:${plan.status}:${plan.occurrenceId ?? ''}`).join('|');
   useEffect(() => {
@@ -187,7 +175,8 @@ export default function WakeRoute() {
       difficulty: value.difficulty,
       soundKey: value.soundKey,
       graceMinutes: value.graceMinutes,
-      active: current?.status === 'Active',
+      // Left out when editing: the alarm may have been switched on since this sheet opened.
+      ...(editingId ? {} : { active: false }),
     });
     setAlarmConfig(value);
     closeEditor();
@@ -220,7 +209,7 @@ export default function WakeRoute() {
       <Text accessibilityRole="alert" style={wake.noticeText}>
         {message}
       </Text>
-      {PERMISSION_ERROR.test(message) ? (
+      {isPermissionProblem(message) ? (
         <Touchable
           accessibilityRole="button"
           accessibilityLabel="Review wake permissions"
@@ -245,13 +234,17 @@ export default function WakeRoute() {
           Your alarms
         </Text>
         <Text style={wake.lede}>
-          Up to three. Each has its own time, its own challenge, and its own person to tell.
+          Up to three. Each has its own time, its own challenge, and its own person to look out for you.
         </Text>
       </View>
 
       {error ? notice(error, reviewPermissions) : null}
 
-      {wakePlans.length === 0 ? (
+      {!alarmsKnown ? (
+        <Text style={wake.empty} accessibilityLiveRegion="polite">
+          {hydrationError && !isHydrating ? `Your alarms did not load. ${hydrationError}` : 'Checking your alarms.'}
+        </Text>
+      ) : wakePlans.length === 0 ? (
         <Text style={wake.empty}>
           No alarms yet. New ones start paused, so you can check the time and the challenge before
           one actually rings.
@@ -266,7 +259,7 @@ export default function WakeRoute() {
           const unprotected = !isProtected(plan);
           const healthy = scheduledState?.status === 'scheduled';
           const parts = clockParts(planMinutes(plan.time));
-          const told = unprotected ? 'Nobody is told if you miss it' : `${plan.protectedBy} is told if you miss it`;
+          const watched = unprotected ? 'Nobody can see if you miss it' : `${plan.protectedBy} can see if you miss it`;
           const status = deviceStatusLabel(plan, scheduledState);
           const last = index === wakePlans.length - 1;
 
@@ -281,7 +274,7 @@ export default function WakeRoute() {
             <View key={plan.id} style={[wake.row, last && wake.rowLast]}>
               <Touchable
                 accessibilityRole="button"
-                accessibilityLabel={`${parts.spoken} alarm, ${plan.repeatLabel}, ${live ? 'on' : 'paused'}. ${told}. ${status}`}
+                accessibilityLabel={`${parts.spoken} alarm, ${plan.repeatLabel}, ${live ? 'on' : 'paused'}. ${watched}. ${status}`}
                 accessibilityHint="Opens this alarm to edit, test or delete it"
                 onPress={() => openEditor(plan)}
                 rippleColor={theme.surfaceStrong}
@@ -292,7 +285,7 @@ export default function WakeRoute() {
                   {parts.period ? <Text style={[wake.period, !live && wake.timePaused]}>{parts.period}</Text> : null}
                 </View>
                 <Text style={wake.detail}>{plan.repeatLabel}</Text>
-                <Text style={wake.detail}>{told}</Text>
+                <Text style={wake.detail}>{watched}</Text>
                 <Text style={[wake.status, live && !healthy && scheduledState ? wake.statusProblem : null]}>
                   {status}
                 </Text>
@@ -313,7 +306,7 @@ export default function WakeRoute() {
         })}
       </View>
 
-      {wakePlans.length >= MAX_WAKE_PLANS ? (
+      {!alarmsKnown ? null : wakePlans.length >= MAX_WAKE_PLANS ? (
         <Text style={wake.limit}>
           Three is the limit. More alarms than that and none of them mean anything.
         </Text>
